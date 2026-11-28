@@ -3,8 +3,8 @@
 //! Storage location, in priority order:
 //! 1. `LOYAL_DEFENDER_DATA` env override (tests/CI).
 //! 2. Android: the app's internal files dir
-//!    `/data/user/0/io.github.albraa776.loyaldefender/files` (and the legacy
-//!    `/data/data/...` spelling). The app process owns that UID, so it is
+//!    `/data/user/0/<package>/files` (and the legacy `/data/data/...`
+//!    spelling), where `<package>` is [`ANDROID_PACKAGE_NAME`]. The app process owns that UID, so it is
 //!    writable without any permission. macroquad/miniquad expose no writable
 //!    dir API, and miniquad has no `save` on Android, hence the fixed path.
 //! 3. Desktop: `$HOME/.loyal-defender` (falls back to `%USERPROFILE%`).
