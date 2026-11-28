@@ -16,28 +16,40 @@ changes to the game sources.
 | orientation   | landscape                          |
 | minSdk        | 21                                 |
 | targetSdk     | 35                                 |
-| ABIs          | arm64-v8a, armeabi-v7a, x86_64 (one universal APK) |
+| ABIs          | arm64-v8a, armeabi-v7a, x86_64, x86 (one universal APK) |
 
 ## Required `game/Cargo.toml`
 
 The Android pipeline uses **cargo-quad-apk** (not-fl3), which reads
-`[package.metadata.android]` from the game crate. Required content:
+`[package.metadata.android]` from the game crate.
+
+> **CRITICAL:** `cargo-quad-apk` runs `MainActivity.java`'s
+> `System.loadLibrary(package_name_tail)`, where `package_name_tail` is the last
+> segment of `package_name` (`io.github.albraa776.loyaldefender` →
+> `"loyaldefender"`). Therefore the crate's binary target **MUST** be named
+> `loyaldefender` (no hyphens or underscores!) so `cargo-quad-apk` ships
+> `libloyaldefender.so` rather than `libloyal-defender.so` (which would crash at
+> launch with `UnsatisfiedLinkError`).
+
+Required content:
 
 ```toml
 [package]
-name = "loyal-defender"
+name = "loyaldefender"
 version = "1.0.0"        # MUST equal version.properties VERSION_NAME
 edition = "2021"
 
 [lib]
-# Optional but harmless; "lib" keeps logic usable from tests/examples.
-# The Android APK is built from the [[bin]] target (see below), not from this.
-crate-type = ["lib", "cdylib"]
+name = "loyal_defender"
+path = "src/lib.rs"
+
+[[bin]]
+name = "loyaldefender"
+path = "src/main.rs"
 
 [dependencies]
-macroquad = "0.4"
-# core crate: use whatever name the core agent picked, path dependency:
-# loyal-defender-core = { path = "../core" }
+macroquad = { version = "0.4", features = ["audio"] }
+loyal-defender-core = { path = "../core" }
 
 # ---- Android packaging metadata (cargo-quad-apk format) ----
 [package.metadata.android]
@@ -46,33 +58,34 @@ label = "Loyal Defender"
 version_code = 1          # MUST equal version.properties VERSION_CODE
 version_name = "1.0.0"    # MUST equal VERSION_NAME
 
-# compile/target SDK; platform android-35 is available in CI
 android_version = 35
 target_sdk_version = 35
 min_sdk_version = 21
 
-# one universal APK with all three ABIs
+# One universal APK with all four Android ABIs
 build_targets = [
     "aarch64-linux-android",
     "armv7-linux-androideabi",
     "x86_64-linux-android",
+    "i686-linux-android",
 ]
 
-# Paths are relative to game/:
-assets = "assets/"       # game/assets is packaged into the APK
-res = "res/"             # generated in CI from branding/icon.png (git-ignored)
+assets = "assets/"
+res = "res/"
 icon = "@mipmap/ic_launcher"
 
 fullscreen = true
-opengles_version_major = 3   # matches macroquad/miniquad default GLES3 backend
-opengles_version_minor = 2
+opengles_version = 2.0
+
+[package.metadata.android.application_attributes]
+"android:allowBackup" = "true"
+"android:extractNativeLibs" = "true"
 
 [package.metadata.android.activity_attributes]
-# Landscape is a hard requirement:
-"android:screenOrientation" = "landscape"
-# Without configChanges the activity restarts on rotation/resizes and the
-# game state would be lost:
-"android:configChanges" = "orientation|keyboardHidden|screenSize|screenLayout"
+"android:exported" = "true"
+"android:launchMode" = "singleTask"
+"android:screenOrientation" = "sensorLandscape"
+"android:configChanges" = "orientation|keyboardHidden|screenSize|screenLayout|smallestScreenSize|uiMode"
 ```
 
 **Do NOT add** `[package.metadata.android] signing`, `uses_permission`, or any
@@ -116,11 +129,13 @@ appends glue code that exports `extern "C" fn quad_main()` calling
 
 - Keep the game logic reachable from this bin (either directly in the crate
   or via the `[lib]` target / `core` crate).
-- The default bin name equals the package name (`loyal-defender`); keep it
-  that way — the pipeline expects `loyal-defender.apk`. Do not add extra
-  `[[bin]]` targets.
-- The window conf is desktop-only cosmetics; on Android the manifest controls
-  orientation/fullscreen.
+- The binary name **must** stay `loyaldefender` (matching the last component of
+  `package_name = "io.github.albraa776.loyaldefender"` so `libloyaldefender.so`
+  loads cleanly in `MainActivity.java`) — the pipeline expects `loyaldefender.apk`.
+  Do not add extra `[[bin]]` targets.
+- All art assets under `game/assets/art/` **must be PNGs** (macroquad builds
+  `image` with only the PNG decoder enabled; JPEGs panic on decode). Unit tests
+  in `game/src/assets.rs` enforce this.
 
 ## Version single source of truth
 

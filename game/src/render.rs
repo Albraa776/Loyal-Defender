@@ -66,6 +66,11 @@ impl WorldView {
     pub fn to_screen(&self, x: f32, y: f32) -> Vec2 {
         Vec2::new(x * self.scale + self.ox, y * self.scale + self.oy)
     }
+
+    /// Logical screen point → world point.
+    pub fn to_world(&self, p: Vec2) -> Vec2 {
+        Vec2::new((p.x - self.ox) / self.scale, (p.y - self.oy) / self.scale)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -125,18 +130,18 @@ fn encode_pixel(px: u32, mod_pct: u8) -> [u8; 4] {
 }
 
 impl TerrainRenderer {
-    pub async fn new(terrain: &Terrain) -> Self {
+    pub fn new(terrain: &Terrain, assets: &Assets) -> Self {
         let w = terrain.width as usize;
         let h = terrain.height as usize;
 
         // Ground texture luminance (tint detail) + depth shading.
-        let ground = load_image("art/groundtexture.png").await.ok();
-        let gw = ground.as_ref().map_or(1, |i| i.width as usize).max(1);
-        let gh = ground.as_ref().map_or(1, |i| i.height as usize).max(1);
+        let ground = assets.terrain_image("groundtexture.png");
+        let gw = ground.map_or(1, |i| i.width as usize).max(1);
+        let gh = ground.map_or(1, |i| i.height as usize).max(1);
         let mut mod_pct = vec![100u8; w * h];
         for y in 0..h {
             for x in 0..w {
-                let lum = match &ground {
+                let lum = match ground {
                     Some(img) => {
                         let u = (x * gw / w).min(gw - 1);
                         let v = (y * gh / h).min(gh - 1);
@@ -178,7 +183,7 @@ impl TerrainRenderer {
             if dw <= 0 || dh <= 0 {
                 continue;
             }
-            if let Ok(src) = load_image(&format!("art/{name}")).await {
+            if let Some(src) = assets.terrain_image(name) {
                 let sw = src.width as usize;
                 let sh = src.height as usize;
                 let mut rgba = vec![0u8; (dw as usize) * (dh as usize) * 4];
@@ -350,7 +355,8 @@ fn encode_region(
             buf[bi..bi + 4].copy_from_slice(&color);
         }
     }
-    // Decoration skins (sprite pixels replace the baked rectangles).
+    // Decoration skins (sprite pixels replace the baked rectangles while
+    // respecting craters carved into `terrain.pixels`).
     for mask in deco_masks {
         let mx0 = mask.x.max(x0 as i32) as usize;
         let my0 = mask.y.max(y0 as i32) as usize;
@@ -361,13 +367,19 @@ fn encode_region(
         }
         for y in my0..my1 {
             for x in mx0..mx1 {
-                let lx = x - mask.x as usize;
-                let ly = y - mask.y as usize;
+                // Carved/destroyed pixels remain air.
+                if terrain.pixels[y * w + x] == 0 {
+                    continue;
+                }
+                let lx = (x as i32 - mask.x) as usize;
+                let ly = (y as i32 - mask.y) as usize;
                 let si = (ly * mask.w as usize + lx) * 4;
                 let di = ((y - y0) * stride + (x - x0)) * 4;
                 if mask.rgba[si + 3] > 128 {
                     buf[di..di + 4].copy_from_slice(&mask.rgba[si..si + 4]);
-                } else {
+                } else if (y as i32) < terrain.heightmap[x] {
+                    // Above natural ground surface, transparent sprite corners
+                    // stay clear sky instead of showing a rectangular collision block.
                     buf[di..di + 4].copy_from_slice(&[0, 0, 0, 0]);
                 }
             }
@@ -1188,3 +1200,55 @@ fn draw_texts(state: &GameState, assets: &Assets, scale: f32) {
         crate::ui::draw_text_outlined_centered(assets, &t.text, t.x, t.y, font_size, col);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn world_view_screen_world_roundtrip() {
+        let view = WorldView {
+            scale: 1.5,
+            ox: 40.0,
+            oy: 12.0,
+        };
+        let world = Vec2::new(235.5, 118.25);
+        let screen = view.to_screen(world.x, world.y);
+        let back = view.to_world(screen);
+        assert!((back.x - world.x).abs() < 1e-4);
+        assert!((back.y - world.y).abs() < 1e-4);
+    }
+
+    #[test]
+    fn encode_region_handles_negative_decoration_origin_without_panic() {
+        let mut rng = loyal_defender_core::GameRng::new(42);
+        let mut terrain = Terrain::generate(&mut rng, 120, 80);
+        // Carve a pixel to ensure carved pixels stay transparent even under a mask.
+        terrain.pixels[10 * 120 + 10] = 0;
+        let mod_pct = vec![100u8; 120 * 80];
+        let mask = DecoMask {
+            x: -5,
+            y: -4,
+            w: 20,
+            h: 20,
+            rgba: vec![255u8; 20 * 20 * 4],
+        };
+        let mut buf = vec![0u8; 120 * 80 * 4];
+        encode_region(
+            &terrain,
+            &mod_pct,
+            &[mask],
+            &RectI {
+                x0: 0,
+                y0: 0,
+                x1: 120,
+                y1: 80,
+            },
+            &mut buf,
+            120,
+        );
+        // Carved air pixel must stay alpha 0.
+        assert_eq!(buf[(10 * 120 + 10) * 4 + 3], 0);
+    }
+}
+

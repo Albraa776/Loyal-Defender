@@ -182,8 +182,8 @@ pub fn data_dir() -> Option<PathBuf> {
     }
     #[cfg(target_os = "android")]
     for p in [
-        "/data/user/0/io.github.albraa776.loyaldefender/files",
         "/data/data/io.github.albraa776.loyaldefender/files",
+        "/data/user/0/io.github.albraa776.loyaldefender/files",
     ] {
         let d = PathBuf::from(p);
         if is_writable_dir(&d) {

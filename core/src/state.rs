@@ -468,6 +468,7 @@ impl GameState {
         } else {
             -1.0
         };
+        body.facing = dir < 0.0;
         let (lo, hi) = crate::waves::speed_roll_range(spawn.kind);
         let roll = self.world_rng.next_int_bounded(hi - lo) + lo;
         let mut speed = self.difficulty.speed_ratio() * roll as f32;
@@ -980,7 +981,9 @@ impl GameState {
             if gun.anim_ticks >= combat::DROWN_FRAMES {
                 if self.lives > 0 {
                     self.lives -= 1;
-                    self.respawn_gun_free(&mut Vec::new());
+                    let mut evs = Vec::new();
+                    self.respawn_gun_free(&mut evs);
+                    events.extend(evs);
                 } else {
                     self.gun = None;
                 }
@@ -1006,7 +1009,7 @@ impl GameState {
             );
             if (ix != 2 && iy != 2) || (iy != 2 && gun.jump_vy > 0.0) {
                 gun.airborne = false;
-                gun.jumps_left = gun.max_jumps.min(2);
+                gun.jumps_left = gun.max_jumps;
                 return;
             }
             gun.jump_vx = physics::decay_axis(gun.jump_vx);
@@ -1023,7 +1026,7 @@ impl GameState {
             gun.jump_vy = vy;
             match physics::move_vertical(&self.terrain, &mut gun.body, vy * self.scale) {
                 0 => {
-                    gun.jumps_left = gun.max_jumps.min(2);
+                    gun.jumps_left = gun.max_jumps;
                     gun.jump_vy = 1.0;
                 }
                 1 if gun.body.y >= self.terrain.height as f32 && has_water(self.difficulty) => {
@@ -1404,18 +1407,23 @@ impl GameState {
                     plane.flak_cooldown -= 1;
                 }
                 // Fly.
-                let r = physics::move_horizontal(
+                let _ = physics::move_horizontal(
                     &self.terrain,
                     &mut plane.body,
                     plane.dir * plane.speed * self.scale,
                 );
                 plane_kind = Some(plane.kind);
                 if plane.kind == PlaneKind::Supply {
-                    if r == 1 {
+                    // Only retire after crossing the *far* edge (never while
+                    // still approaching from the off-screen spawn margin).
+                    let exited_far = (plane.dir > 0.0 && plane.body.x > self.width as f32 + 100.0)
+                        || (plane.dir < 0.0 && plane.body.x + plane.body.w as f32 < -100.0);
+                    if exited_far {
                         // Leaves the screen without dropping (`bxa.h()`).
                         plane.crashing = true;
                         plane.on_fire = false;
                         plane.crash_spin = f32::NEG_INFINITY; // removal marker
+                        self.wave.planes_destroyed += 1;
                     }
                 } else if !matches!(
                     plane.kind,
@@ -1677,25 +1685,32 @@ impl GameState {
             self.wave.planes_destroyed += 1;
             return;
         }
-        // Off-screen while crashing → silent removal.
+        // Off-screen while crashing → silent removal (counts as resolved so
+        // the wave cannot soft-lock).
         if px > self.width as f32 + width_half
             || px < -width_half
             || py < 0.0
             || py > self.height as f32
         {
             self.planes[index].crash_spin = f32::NEG_INFINITY;
+            self.wave.planes_destroyed += 1;
         }
     }
 
     /// `bvk.c_()` — mid-air fireball destruction (bullets, EMP).
     fn destroy_plane_fireball(&mut self, index: usize, events: &mut Vec<Event>) {
-        let (px, py, radius) = {
-            let Some(plane) = self.planes.get(index) else {
+        let (px, py, radius, drop_crate) = {
+            let Some(plane) = self.planes.get_mut(index) else {
                 return;
             };
             let c = plane.body.center();
-            (c.0, c.1, plane.body.w as f32 / 2.0)
+            let had_crate = plane.has_crate;
+            plane.has_crate = false;
+            (c.0, c.1, plane.body.w as f32 / 2.0, had_crate)
         };
+        if drop_crate {
+            self.spawn_crate(px, py, events);
+        }
         events.push(Event::Explosion {
             x: px,
             y: py,
@@ -1715,6 +1730,7 @@ impl GameState {
     fn start_plane_crash(&mut self, index: usize, events: &mut Vec<Event>) {
         let on_fire;
         let eject_at;
+        let drop_crate;
         {
             let Some(plane) = self.planes.get_mut(index) else {
                 return;
@@ -1729,8 +1745,14 @@ impl GameState {
             plane.crash_spin = combat::CRASH_SPIN;
             plane.hovering = false;
             on_fire = plane.on_fire;
+            drop_crate = plane.has_crate;
+            plane.has_crate = false;
             eject_at = Some((px, py));
             events.push(Event::PlaneCrashStarted { x: px, y: py });
+        }
+        if drop_crate {
+            let (px, py) = eject_at.unwrap();
+            self.spawn_crate(px, py, events);
         }
         if combat::pilot_ejects(&mut self.world_rng, on_fire) {
             let (px, py) = eject_at.unwrap();
@@ -1749,11 +1771,11 @@ impl GameState {
             })
             .collect();
         for i in targets {
-            self.start_plane_crash(i, events);
-            // EMP fires the plane: no pilot eject.
+            // EMP fires the plane before crash starts so no pilot ejects.
             if let Some(p) = self.planes.get_mut(i) {
                 p.on_fire = true;
             }
+            self.start_plane_crash(i, events);
         }
     }
 
@@ -2393,6 +2415,24 @@ impl GameState {
     // ------------------------------------------------------------------
     // Projectiles
 
+    /// Mark projectile `index` for removal and return player rocket ammo slot
+    /// (`bwq.b(boolean)` → `launcher.h()`). Idempotent if already removed.
+    fn remove_projectile(&mut self, index: usize) {
+        let Some(p) = self.projectiles.get_mut(index) else {
+            return;
+        };
+        if p.body.h == 0 {
+            return;
+        }
+        let is_player_rocket = matches!(p.kind, ProjectileKind::PlayerRocket { .. });
+        p.body.h = 0;
+        if is_player_rocket {
+            if let Some(gun) = self.gun.as_mut() {
+                gun.rockets_in_air = (gun.rockets_in_air - 1).max(0);
+            }
+        }
+    }
+
     fn update_projectiles(&mut self, events: &mut Vec<Event>) {
         let count = self.projectiles.len();
         for i in 0..count {
@@ -2415,7 +2455,8 @@ impl GameState {
                     let far_out = px < -50.0
                         || px > self.width as f32 + 50.0
                         || p.body.y > self.height as f32
-                        || py < 0.0 && !matches!(p.kind, ProjectileKind::PlayerRocket { .. });
+                        || py < -50.0
+                        || (py < 0.0 && !matches!(p.kind, ProjectileKind::PlayerRocket { .. }));
                     if !matches!(p.kind, ProjectileKind::PlayerRocket { .. }) || far_out {
                         gone = true;
                     }
@@ -2425,8 +2466,11 @@ impl GameState {
                     if rh == 0 {
                         impact = true;
                     } else if rh == 1 {
-                        let (px, _) = p.body.center();
-                        let far_out = px < -50.0 || px > self.width as f32 + 50.0;
+                        let (px, py) = p.body.center();
+                        let far_out = px < -50.0
+                            || px > self.width as f32 + 50.0
+                            || py < -50.0
+                            || p.body.y > self.height as f32;
                         if !matches!(p.kind, ProjectileKind::PlayerRocket { .. }) || far_out {
                             gone = true;
                         }
@@ -2436,7 +2480,7 @@ impl GameState {
                 let _ = rh;
             }
             if gone {
-                self.projectiles[i].body.h = 0;
+                self.remove_projectile(i);
                 continue;
             }
             if impact {
@@ -2451,6 +2495,8 @@ impl GameState {
                 plane_index,
                 hit_unit,
                 unit_index,
+                hit_chute,
+                chute_index,
                 hit_bomb,
                 bomb_index,
             ) = {
@@ -2459,6 +2505,8 @@ impl GameState {
                 let mut pi_hit = usize::MAX;
                 let mut ints_unit = false;
                 let mut ui_hit = usize::MAX;
+                let mut ints_chute = false;
+                let mut ci_hit = usize::MAX;
                 let mut ints_bomb = false;
                 let mut bi_hit = usize::MAX;
                 match p.kind {
@@ -2483,6 +2531,19 @@ impl GameState {
                             }
                         }
                         if !ints_plane && !ints_unit {
+                            for (ui, unit) in self.units.iter().enumerate() {
+                                if !unit.dying {
+                                    if let Some(chute) = unit.parachute.as_ref() {
+                                        if p.body.intersects(&chute.body) {
+                                            ints_chute = true;
+                                            ci_hit = ui;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !ints_plane && !ints_unit && !ints_chute {
                             for (bi, bomb) in self.bombs.iter().enumerate() {
                                 if bomb.fuse_ticks == -1 {
                                     continue;
@@ -2495,8 +2556,8 @@ impl GameState {
                             }
                         }
                         (
-                            p.kind, piercing, ints_plane, pi_hit, ints_unit, ui_hit, ints_bomb,
-                            bi_hit,
+                            p.kind, piercing, ints_plane, pi_hit, ints_unit, ui_hit, ints_chute,
+                            ci_hit, ints_bomb, bi_hit,
                         )
                     }
                     ProjectileKind::ChopperRocket | ProjectileKind::ChopperBullet => {
@@ -2508,7 +2569,8 @@ impl GameState {
                             }
                         }
                         (
-                            p.kind, false, ints_plane, pi_hit, ints_unit, ui_hit, ints_bomb, bi_hit,
+                            p.kind, false, ints_plane, pi_hit, ints_unit, ui_hit, ints_chute,
+                            ci_hit, ints_bomb, bi_hit,
                         )
                     }
                 }
@@ -2518,14 +2580,21 @@ impl GameState {
                     if intersects_plane {
                         self.bullet_hits_plane(plane_index, events);
                         if !piercing {
-                            self.projectiles[i].body.h = 0;
+                            self.remove_projectile(i);
                             continue;
                         }
                     }
                     if hit_unit {
                         self.kill_unit(unit_index, events);
                         if !piercing {
-                            self.projectiles[i].body.h = 0;
+                            self.remove_projectile(i);
+                            continue;
+                        }
+                    }
+                    if hit_chute {
+                        self.units[chute_index].parachute = None;
+                        if !piercing {
+                            self.remove_projectile(i);
                             continue;
                         }
                     }
@@ -2554,7 +2623,7 @@ impl GameState {
                             self.bombs[bomb_index].fuse_ticks = -1;
                         }
                         if !piercing {
-                            self.projectiles[i].body.h = 0;
+                            self.remove_projectile(i);
                             continue;
                         }
                     }
@@ -2562,7 +2631,7 @@ impl GameState {
                 ProjectileKind::ChopperRocket | ProjectileKind::ChopperBullet => {
                     if hit_unit {
                         self.kill_unit(unit_index, events);
-                        self.projectiles[i].body.h = 0;
+                        self.remove_projectile(i);
                         continue;
                     }
                     let touches_gun = self
@@ -2573,7 +2642,7 @@ impl GameState {
                         .unwrap_or(false);
                     if touches_gun {
                         self.kill_gun(events);
-                        self.projectiles[i].body.h = 0;
+                        self.remove_projectile(i);
                     }
                 }
             }
@@ -2604,10 +2673,6 @@ impl GameState {
                     radius,
                     kind: ExplosionKind::Rocket,
                 });
-                // Rocket returns to ammo (`bwq.b(boolean)` → `launcher.h()`).
-                if let Some(gun) = self.gun.as_mut() {
-                    gun.rockets_in_air = (gun.rockets_in_air - 1).max(0);
-                }
             }
             ProjectileKind::ChopperRocket => {
                 self.terrain
@@ -2628,7 +2693,7 @@ impl GameState {
                 });
             }
         }
-        self.projectiles[index].body.h = 0;
+        self.remove_projectile(index);
     }
 
     fn bomb_within(&self, x: f32, y: f32, radius: f32) -> Option<usize> {
@@ -2862,7 +2927,7 @@ fn reset_gun(gun: &mut Gun, width: i32) {
     gun.body.rotation = 0.0;
     gun.hp = combat::HP;
     gun.blink = 100;
-    gun.jumps_left = gun.max_jumps.min(2);
+    gun.jumps_left = gun.max_jumps;
     gun.jump_vx = 0.0;
     gun.jump_vy = 1.0;
     gun.airborne = false;

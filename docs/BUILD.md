@@ -30,14 +30,14 @@ a matching NDK/SDK.
 `workflow_dispatch`:
 
 1. **Checkout + toolchain**
-   - JDK 21 (Temurin), Rust stable + targets
-     `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`
-   - Android SDK + NDK r27 (`27.3.13750724`) come **preinstalled** on
-     `ubuntu-latest` runners (`ANDROID_HOME=/usr/local/lib/android/sdk`,
-     `ANDROID_NDK_HOME` set by the runner image; the workflow exports it as
-     `NDK_HOME` for the packaging tool). Build-tools 37.0.0 (aapt2, d8,
-     zipalign, apksigner) and platform `android-35` are preinstalled; nothing
-     extra is installed.
+   - JDK 21 (Temurin), Rust stable + all 4 Android targets
+     `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`,
+     `i686-linux-android`
+   - 64-bit Android targets pass `-C link-arg=-z -C link-arg=max-page-size=16384`
+     for Android 15/16 16 KB page-size compatibility.
+   - `libasound2-dev` + `pkg-config` are installed on Ubuntu for desktop audio
+     compilation (`macroquad` `audio` feature).
+   - Android SDK + NDK come **preinstalled** on `ubuntu-latest` runners.
    - `cargo install --git https://github.com/not-fl3/cargo-quad-apk` (pinned
      commit) with [Swatinem/rust-cache@v2](https://github.com/Swatinem/rust-cache)
      caching; the installed binary is additionally cached via `actions/cache`.
@@ -47,16 +47,19 @@ a matching NDK/SDK.
 3. **Asset preparation** (`scripts/prepare_assets.sh`, see below) — WAV→OGG
    conversion and icon mipmaps into the staging locations the packager reads.
 
-4. **Packaging** — `cargo quad-apk build -p loyal-defender --release --nosign`
-   produces a single universal, aligned, unsigned APK containing all three
-   ABIs, configured via `[package.metadata.android]` in `game/Cargo.toml`
-   (see [APP_PACKAGING_NOTES.md](APP_PACKAGING_NOTES.md)).
+4. **Packaging** — `cargo quad-apk build --package loyaldefender --release --nosign`
+   produces a single universal APK containing all four ABIs with
+   `libloyaldefender.so`, configured via `[package.metadata.android]` in
+   `game/Cargo.toml` (see [APP_PACKAGING_NOTES.md](APP_PACKAGING_NOTES.md)).
 
-5. **Signing** — `apksigner sign` (from the SDK build-tools) signs the APK
-   with the committed public keystore
-   (`branding/loyal-defender.keystore`, properties read from
-   `branding/keystore.properties`), then `apksigner verify` confirms the
-   signature. No GitHub secrets are involved.
+5. **Re-dex, align, sign & verify** — CI re-dexes the compiled Java glue with
+   `d8 --no-desugaring --min-api 21` (producing DEX 035 compatible with Android
+   5.0–16 instead of cargo-quad-apk's hardcoded API 26), re-runs `zipalign`,
+   signs with `apksigner sign --min-sdk-version 21` using the committed public
+   keystore (`branding/loyal-defender.keystore`), runs an automated APK
+   integrity check (manifest, `exported=true`, `extractNativeLibs=true`, all 4
+   ABIs `libloyaldefender.so`, 16 KB ELF LOAD alignment, DEX 035, 82 PNGs / 32
+   OGGs), and boots the APK on an Android 9 (API 28) emulator smoke test.
 
 6. **Outputs** —
    `Loyal-Defender-v{VERSION_NAME}.apk` and

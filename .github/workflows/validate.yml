@@ -1,7 +1,8 @@
 name: Validate
 
-# Gate for every push/PR on main: formatting, clippy (warnings denied), and
-# the full workspace test suite (includes the core/ parity harness).
+# Gate for every push/PR on main (and manual dispatch): formatting, clippy
+# (warnings denied), and the full workspace test suite (includes the core/
+# parity harness and game/ asset integrity checks).
 # APK builds live in release.yml.
 
 on:
@@ -9,6 +10,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,6 +22,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install Linux audio dev headers (ALSA for macroquad audio)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -29,13 +36,29 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: cargo fmt --check
-        run: cargo fmt --all -- --check
+        run: |
+          if ! OUT="$(cargo fmt --all -- --check 2>&1)"; then
+            echo "$OUT"
+            echo "$OUT" | head -n 40 | while IFS= read -r l; do echo "::error::$l"; done
+            exit 1
+          fi
 
       - name: cargo clippy (deny warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          if ! OUT="$(cargo clippy --workspace --all-targets -- -D warnings 2>&1)"; then
+            echo "$OUT"
+            echo "$OUT" | grep -E "^(error|warning|  --> )" | head -n 40 | while IFS= read -r l; do echo "::error::$l"; done
+            exit 1
+          fi
 
-      - name: cargo test (core parity suite included)
-        run: cargo test --workspace
+      - name: cargo test (core parity + asset integrity suites)
+        run: |
+          if ! OUT="$(cargo test --workspace 2>&1)"; then
+            echo "$OUT"
+            echo "$OUT" | tail -n 40 | while IFS= read -r l; do echo "::error::$l"; done
+            exit 1
+          fi
+          echo "$OUT" | tail -n 30
 
       # Job outputs cannot use hashFiles (not available at job level), so the
       # marker presence is detected here and forwarded as an output.
@@ -56,12 +79,6 @@ jobs:
     name: rust-anything gate (core)
     runs-on: ubuntu-latest
     needs: rust
-    # The rust-anything gate compares the ported core/ against artifacts
-    # produced by rust-anything's own record/go workflow. Those artifacts
-    # are only available once the porting agent commits them alongside the
-    # marker file below. Until then this job is skipped and the authoritative
-    # behavior gate remains the parity suite (cargo test) above.
-    # See docs/BUILD.md ("rust-anything gate").
     if: needs.rust.outputs.gate_enabled == 'true'
     steps:
       - uses: actions/checkout@v4

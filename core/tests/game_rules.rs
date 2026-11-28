@@ -782,3 +782,124 @@ fn one_time_texts_deduplicate() {
     st.one_time_text(TXT_PILOT, 10.0, 10.0, 12, &mut evs);
     assert_eq!(evs.len(), n, "second pilot text suppressed (bwa HashSet)");
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for core combat & wave-completion invariants
+
+#[test]
+fn rocket_fired_upward_returns_ammo_after_exiting_sky() {
+    let mut st = started(911);
+    let mut evs = Vec::new();
+    st.planes.clear();
+    for _ in 0..120 {
+        st.tick(&[], &mut evs);
+    }
+    let (gx, gy) = st.gun.as_ref().unwrap().body.center();
+    st.tick(
+        &[Input::TapFire {
+            x: gx,
+            y: gy - 120.0,
+        }],
+        &mut evs,
+    );
+    assert_eq!(st.gun.as_ref().unwrap().rockets_in_air, 1);
+    for _ in 0..120 {
+        st.tick(&[], &mut evs);
+    }
+    assert_eq!(
+        st.gun.as_ref().unwrap().rockets_in_air,
+        0,
+        "sky-exiting rocket must free ammo slot"
+    );
+    assert!(st.projectiles.is_empty());
+}
+
+#[test]
+fn rocket_hitting_plane_returns_ammo_immediately() {
+    let mut st = started(912);
+    let mut evs = Vec::new();
+    st.planes.clear();
+    for _ in 0..120 {
+        st.tick(&[], &mut evs);
+    }
+    let (gx, gy) = st.gun.as_ref().unwrap().body.center();
+    let spawn = loyal_defender_core::waves::PlaneSpawn {
+        kind: PlaneKind::Bomber,
+        x: (gx as i32) - 56,
+        y: (gy as i32) - 80,
+        stars: Default::default(),
+        supply: false,
+    };
+    st.spawn_plane(&spawn, &mut evs);
+    st.tick(
+        &[Input::TapFire {
+            x: gx,
+            y: gy - 80.0,
+        }],
+        &mut evs,
+    );
+    for _ in 0..40 {
+        st.tick(&[], &mut evs);
+    }
+    assert_eq!(
+        st.gun.as_ref().unwrap().rockets_in_air,
+        0,
+        "plane-hitting rocket must free ammo slot"
+    );
+}
+
+#[test]
+fn supply_plane_crosses_screen_and_drops_crate_when_shot() {
+    let mut st = started(913);
+    let mut evs = Vec::new();
+    st.planes.clear();
+    st.wave.planes_spawned = 1;
+    st.wave.planes_destroyed = 0;
+    let spawn = loyal_defender_core::waves::PlaneSpawn {
+        kind: PlaneKind::Supply,
+        x: -200,
+        y: 20,
+        stars: Default::default(),
+        supply: true,
+    };
+    st.spawn_plane(&spawn, &mut evs);
+    // Approaching from off-screen must NOT self-delete on tick 1.
+    st.tick(&[], &mut evs);
+    assert_eq!(
+        st.planes.len(),
+        1,
+        "supply plane must survive while entering screen"
+    );
+    // Let it fly all the way past the far edge; wave must resolve.
+    for _ in 0..600 {
+        st.tick(&[], &mut evs);
+        if st.planes.is_empty() {
+            break;
+        }
+    }
+    assert!(st.planes.is_empty());
+    assert!(
+        st.wave.planes_resolved(),
+        "departing supply plane must count as resolved"
+    );
+}
+
+#[test]
+fn multijump_boots_survive_landing() {
+    let mut st = started(914);
+    let mut evs = Vec::new();
+    st.planes.clear();
+    for _ in 0..120 {
+        st.tick(&[], &mut evs);
+    }
+    assert!(st.apply_crate(CrateKind::MultiJumpBoots, &mut evs));
+    for _ in 0..10 {
+        st.tick(&[], &mut evs);
+    }
+    let gun = st.gun.as_ref().unwrap();
+    assert!(gun.has_unlimited_jumps());
+    assert!(
+        gun.jumps_left > 1000,
+        "landing must preserve unlimited jumps"
+    );
+}

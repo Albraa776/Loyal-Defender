@@ -108,7 +108,7 @@ impl Body {
         if self.rotation == 0.0 {
             return raw.into_iter().map(|(a, b)| (a + px, b + py)).collect();
         }
-        let (cos, sin) = self.rotation.sin_cos();
+        let (sin, cos) = self.rotation.sin_cos();
         raw.into_iter()
             .map(|(a, b)| {
                 let (ra, rb) = (a - cx, b - cy);
