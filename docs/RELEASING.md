@@ -38,10 +38,13 @@ Tag runs additionally publish a GitHub Release with both files attached.
 
 4. Wait for `release.yml` to finish; the release appears under
    <https://github.com/Albraa776/Loyal-Defender/releases> with the APK and
-   source ZIP attached.
+   source ZIP attached. Tag builds additionally gate on the emulator smoke-test
+   matrix (API 22 / 28 / 34; see [BUILD.md](BUILD.md)) — all three legs must
+   pass before the GitHub Release is published.
 5. Smoke-test: install the APK over the previous version on a real device
-   (must update in place — that is what the public keystore guarantees) and
-   start a game. If it installs and boots, the release is good.
+   (must update in place — that is what the public keystore guarantees, plus a
+   strictly increasing `VERSION_CODE`: 1.0.1/code 2 updates over 1.0.0/code 1)
+   and start a game. If it installs and boots, the release is good.
 
 ## Tag/version convention
 

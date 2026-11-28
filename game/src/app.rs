@@ -70,6 +70,9 @@ pub struct App {
     paused: bool,
     save: SaveData,
     pending: Option<PendingWorld>,
+    /// Armed while `Screen::Playing` so viewport drift (Android insets settling
+    /// right after a match starts, or window resizes) re-adapts the world.
+    playing_adapt_armed: bool,
     name_entry: Option<NameEntry>,
     new_record_rank: Option<usize>,
     /// Hover-sound bookkeeping (index of the currently hovered widget).
@@ -125,6 +128,7 @@ impl App {
             screen: Screen::Welcome,
             paused: false,
             pending: None,
+            playing_adapt_armed: false,
             name_entry: None,
             new_record_rank: None,
             hover_slot: None,
@@ -183,27 +187,61 @@ impl App {
         }
     }
 
+    /// Rebuild the world at the current screen dimensions (Android fullscreen
+    /// insets settling or a window resize changed the viewport). With
+    /// `restart_match`, also (re)starts the match for the current difficulty —
+    /// used when the viewport drifts during `Screen::Playing`, where the
+    /// simulation state is dimension-dependent.
+    fn rebuild_world(&mut self, restart_match: bool) {
+        let seed = now_seed();
+        let (w, h) = Self::current_world_dims();
+        let difficulty = self.state.difficulty;
+        let mut events = Vec::new();
+        self.state = GameState::new(w, h, difficulty, seed);
+        if restart_match {
+            self.state.start_game(difficulty, seed, &mut events);
+        }
+        self.terrain = TerrainRenderer::new(&self.state.terrain, &self.assets);
+        self.fx = Fx::new(
+            w as f32,
+            h as f32,
+            seed as u64,
+            self.save.settings.particles,
+        );
+        self.prev = Snapshot::of(&self.state);
+        if restart_match {
+            self.paused = false;
+            self.sim_acc = 0.0;
+            self.input.reset();
+            self.post_tick(&events);
+        }
+    }
+
     // ------------------------------------------------------------------
     // Frame
 
-    pub fn frame(&mut self, dt: f32) {
+    pub async fn frame(&mut self, dt: f32) {
         let dt = dt.min(0.25);
 
-        // Adapt menu world if Android fullscreen insets or window resize changed
-        // the viewport dimensions while not in an active match.
-        if !matches!(self.screen, Screen::Playing | Screen::GameOver) && self.pending.is_none() {
+        // Adapt the world if Android fullscreen insets or window resize changed
+        // the viewport dimensions. macroquad exposes no resize event, so the
+        // drift check against screen_width/height is the resize detector.
+        if self.pending.is_none() {
             let (w, h) = Self::current_world_dims();
-            if (w - self.state.width).abs() > 16 || (h - self.state.height).abs() > 16 {
-                let seed = now_seed();
-                self.state = GameState::new(w, h, self.state.difficulty, seed);
-                self.terrain = TerrainRenderer::new(&self.state.terrain, &self.assets);
-                self.fx = Fx::new(
-                    w as f32,
-                    h as f32,
-                    seed as u64,
-                    self.save.settings.particles,
-                );
-                self.prev = Snapshot::of(&self.state);
+            let drifted = (w - self.state.width).abs() > 16 || (h - self.state.height).abs() > 16;
+            if drifted {
+                if !matches!(self.screen, Screen::Playing | Screen::GameOver) {
+                    // Menus: the world is decorative — rebuild it freely.
+                    self.rebuild_world(false);
+                } else if self.screen == Screen::Playing && self.playing_adapt_armed {
+                    // Insets-settle race at match start: PendingWorld::NewGame
+                    // baked the pre-settle dimensions. On the first observed
+                    // drift after entering Playing (and any later one) rebuild
+                    // the match at the settled viewport size — in that race
+                    // window the run has barely started, so the restart is
+                    // invisible.
+                    self.rebuild_world(true);
+                }
             }
         }
 
@@ -229,6 +267,8 @@ impl App {
                     self.sim_acc = 0.0;
                     self.input.reset();
                     self.post_tick(&events);
+                    // Watch for viewport drift (insets settling) from now on.
+                    self.playing_adapt_armed = true;
                 }
                 PendingWorld::BackToMenu => {
                     let seed = now_seed();
@@ -269,17 +309,62 @@ impl App {
                 let pause_rect = ui::pause_button_rect(pcx, pcy, psize);
                 self.input
                     .update_pointer(gun, self.state.scale, &view, Some(pause_rect));
-                if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::P) {
+                if is_key_pressed(KeyCode::Escape)
+                    || is_key_pressed(KeyCode::P)
+                    || is_key_pressed(KeyCode::Back)
+                {
                     self.paused = true;
                     self.input.reset();
                     self.sfx("mouseclick");
                 }
             }
             Screen::Playing => {
-                // Paused: ESC / P or overlay buttons resume.
+                // Paused: ESC / P / Back or overlay buttons resume.
+                if is_key_pressed(KeyCode::Escape)
+                    || is_key_pressed(KeyCode::P)
+                    || is_key_pressed(KeyCode::Back)
+                {
+                    self.paused = false;
+                    self.input.reset();
+                    self.sfx("mouseclick");
+                }
             }
             _ => {
                 self.input.reset();
+            }
+        }
+
+        // Android/TV Back navigation (the Java glue intercepts KEYCODE_BACK
+        // before it can finish the activity; see game/android/ and quad.toml).
+        // Back is the pause key in-game and back navigation on sub-screens; on
+        // the Welcome screen it does nothing (never exits the app).
+        if is_key_pressed(KeyCode::Back) {
+            match self.screen {
+                // Playing: the pause/resume branch above already handled Back.
+                Screen::Playing => {}
+                // Name entry must be confirmed before leaving the dialog.
+                Screen::GameOver if self.name_entry.is_some() => {}
+                Screen::GameOver => {
+                    self.pending = Some(PendingWorld::BackToMenu);
+                }
+                Screen::Difficulty => {
+                    self.sfx("mouseclick");
+                    self.screen = Screen::Welcome;
+                }
+                Screen::Settings => {
+                    self.sfx("mouseclick");
+                    self.save.save();
+                    self.screen = Screen::Welcome;
+                }
+                Screen::Help(_) => {
+                    self.sfx("mouseclick");
+                    self.screen = Screen::Welcome;
+                }
+                Screen::Highscores => {
+                    self.sfx("mouseclick");
+                    self.screen = Screen::Welcome;
+                }
+                Screen::Welcome => {}
             }
         }
 
@@ -292,15 +377,17 @@ impl App {
             }
         }
 
-        // Music policy.
+        // Music policy (lazy: theme loops decode on first use of their slot).
         let music = match (self.screen, self.paused) {
             (Screen::Playing, false) => MusicSlot::Game,
             (Screen::Playing, true) => MusicSlot::None,
             (Screen::GameOver, _) => MusicSlot::GameOver,
             _ => MusicSlot::Menu,
         };
+        let music_vol = self.vol(VolumeChannel::Music);
         self.audio
-            .set_music(&self.assets, music, self.vol(VolumeChannel::Music));
+            .set_music(&mut self.assets, music, music_vol)
+            .await;
 
         // FX integration each frame (fire trails, gas wisps, bomb whistles).
         self.frame_visuals(dt);
@@ -1571,9 +1658,13 @@ pub async fn run() {
     let assets = Assets::load().await;
     let mut app = App::new(assets);
     let vol = app.vol(VolumeChannel::Music);
-    app.audio.set_music(&app.assets, MusicSlot::Menu, vol);
+    // Menu theme on entering the menu — this decodes the loop lazily here
+    // (first use of the Menu slot); the game loop decodes on match start.
+    app.audio
+        .set_music(&mut app.assets, MusicSlot::Menu, vol)
+        .await;
     loop {
-        app.frame(get_frame_time());
+        app.frame(get_frame_time()).await;
         next_frame().await;
     }
 }

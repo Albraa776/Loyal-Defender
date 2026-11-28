@@ -51,8 +51,8 @@
 //! diff 882/882, gate passed, and `core/tests/parity_cases.rs` replays them
 //! against this crate under `cargo test`). Determinism: all randomness flows
 //! through two seeded [`GameRng`] streams (wave system + world) derived from
-//! one seed. Wall-clock timers (rocket 200 ms, dud fuse 2 s, grenade 5 s) map
-//! to 5/50/125 ticks at the fixed 25 Hz.
+//! one seed. Wall-clock timers (rocket 200 ms, dud fuse 3 s, grenade 5 s) map
+//! to 5/75/125 ticks at the fixed 25 Hz.
 
 pub mod combat;
 pub mod difficulty;
@@ -66,7 +66,9 @@ pub mod waves;
 
 pub use combat::UpgradeLoss;
 pub use difficulty::Difficulty;
-pub use entities::{Bomb, BombKind, Crate, CrateKind, Effect, Gun, Plane, Unit, UnitKind};
+pub use entities::{
+    Bomb, BombKind, Crate, CrateKind, Effect, Gun, Plane, ProjectileShooter, Unit, UnitKind,
+};
 pub use rng::GameRng;
 pub use scoring::{rank_name, Highscores};
 pub use state::{

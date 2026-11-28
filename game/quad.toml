@@ -1,0 +1,24 @@
+# cargo-quad-apk glue injection (pinned commit d411c8fe1c08339e46d7dc6b40ac04ea5e3a01b6).
+#
+# Mechanism, verified from that commit's source:
+# - src/ops/build/util.rs `collect_java_files()` reads a `quad.toml` from the
+#   root of every package in the resolved workspace; the `main_activity_inject`
+#   field (singular, package-root-relative path) registers a Java template that
+#   is merged into miniquad's MainActivity.java.
+# - src/ops/build/preprocessor.rs `preprocess_main_activity()` parses each
+#   inject file for `//% SLOT ... //% END` blocks and splices them into the
+#   marker slots of miniquad's java/MainActivity.java template.
+#   Slot names (exact): IMPORTS, QUAD_SURFACE_ON_CREATE_INPUT_CONNECTION,
+#   RESIZING_LAYOUT_BODY, RESIZING_LAYOUT_CONSTRUCTOR,
+#   RESIZING_LAYOUT_ON_APPLY_WINDOW_INSETS, MAIN_ACTIVITY_BODY,
+#   MAIN_ACTIVITY_ON_CREATE, MAIN_ACTIVITY_ON_RESUME, MAIN_ACTIVITY_ON_PAUSE,
+#   MAIN_ACTIVITY_ON_ACTIVITY_RESULT.
+# - src/ops/build.rs reads the MainActivity template from
+#   <miniquad>/java/MainActivity.java (miniquad 0.4.11 is the pinned build).
+#
+# We use this to (1) keep the system Back gesture/button inside the game
+# instead of letting Activity.onBackPressed() finish the activity mid-match,
+# and (2) pad the layout by display-cutout insets so HUD/title never sit under
+# a notch on 19.5:9 phones. See android/main_activity_inject.java and
+# docs/APP_PACKAGING_NOTES.md.
+main_activity_inject = "android/main_activity_inject.java"

@@ -19,6 +19,13 @@ use serde::{Deserialize, Serialize};
 
 use loyal_defender_core::scoring::HighscoreEntry;
 
+/// The Android application id. MUST stay in sync with
+/// `[package.metadata.android] package_name` in `game/Cargo.toml` (the
+/// `android_package_name_matches_cargo_manifest` test below fails on drift,
+/// and release.yml greps the same invariant). Single constant used for both
+/// `/data/data/<pkg>/files` and `/data/user/0/<pkg>/files` spellings.
+pub const ANDROID_PACKAGE_NAME: &str = "io.github.albraa776.loyaldefender";
+
 /// Player preferences (all persisted).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -181,11 +188,8 @@ pub fn data_dir() -> Option<PathBuf> {
         }
     }
     #[cfg(target_os = "android")]
-    for p in [
-        "/data/data/io.github.albraa776.loyaldefender/files",
-        "/data/user/0/io.github.albraa776.loyaldefender/files",
-    ] {
-        let d = PathBuf::from(p);
+    for head in ["/data/data", "/data/user/0"] {
+        let d = PathBuf::from(format!("{head}/{ANDROID_PACKAGE_NAME}/files"));
         if is_writable_dir(&d) {
             return Some(d);
         }
@@ -208,6 +212,21 @@ pub fn data_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_package_name_matches_cargo_manifest() {
+        // The [package.metadata.android] section of game/Cargo.toml drives the
+        // packaged applicationId and therefore the on-device data directory.
+        // Keep ANDROID_PACKAGE_NAME in lockstep with it (release.yml also
+        // greps this invariant so drift fails the release, not just tests).
+        let manifest = include_str!("../Cargo.toml");
+        let want = format!("package_name = \"{ANDROID_PACKAGE_NAME}\"");
+        assert!(
+            manifest.contains(&want),
+            "game/Cargo.toml [package.metadata.android] package_name drifted \
+             from persist.rs ANDROID_PACKAGE_NAME (expected line `{want}`)"
+        );
+    }
 
     fn entry(name: &str, score: i32, difficulty: &str, ts: i64) -> HighscoreEntry {
         HighscoreEntry {

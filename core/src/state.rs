@@ -14,7 +14,7 @@ use crate::combat::{self, UpgradeLoss};
 use crate::difficulty::{has_water, Difficulty, HARD_RATIO, TICK_MS};
 use crate::entities::{
     sizes, Body, Bomb, BombKind, Contour, Crate, CrateKind, Effect, FloatText, Gun, Parachute,
-    Plane, Projectile, ProjectileKind, Unit, UnitKind,
+    Plane, Projectile, ProjectileKind, ProjectileShooter, Unit, UnitKind,
 };
 use crate::physics;
 use crate::rng::{scale_for_height, GameRng};
@@ -427,6 +427,10 @@ impl GameState {
             anim_ticks: 0,
         };
         self.gun = Some(gun);
+        // `Game.a(bwm, i)` → `bwm.h()` → `bwm.P()` (d/bwm.java:135-165): every
+        // gun spawn rolls the upgrade-loss loop, consuming its RNG even when a
+        // fresh gun has nothing to lose (100 iterations × the two rolls).
+        let _loss = combat::upgrade_loss(&mut self.world_rng, false, false, 1);
         events.push(Event::GunRespawned {
             x: self.width as f32 / 2.0,
             y: 0.0,
@@ -438,8 +442,8 @@ impl GameState {
         if self.gun.is_none() {
             // bzr.c(-2): a fresh gun consumes a life (net zero after the +1).
             self.spawn_gun(events);
-        } else if let Some(gun) = self.gun.as_mut() {
-            reset_gun(gun, self.width);
+        } else {
+            self.reset_gun(events);
         }
     }
 
@@ -537,6 +541,7 @@ impl GameState {
             spin: -1.5,
             speed,
             disarmed: false,
+            removed: false,
         };
         self.bombs.push(bomb);
     }
@@ -560,7 +565,6 @@ impl GameState {
             poisoned: false,
             parachute: None,
             drift: 0.0,
-            drift_timer: 0,
             freefall: 0.0,
             dead_anim: 0,
             dying: false,
@@ -1105,7 +1109,6 @@ impl GameState {
         let unit_count = self.units.len();
         for i in 0..unit_count {
             let mut just_died: Option<(f32, f32, UnitKind)> = None;
-            let mut attached = false;
             let gun_x = self.nearest_gun_x();
             {
                 let Some(unit) = self.units.get_mut(i) else {
@@ -1126,79 +1129,77 @@ impl GameState {
                 } else if unit.hp < combat::HP {
                     unit.hp += 1;
                 }
-                if just_died.is_none() {
-                    // Drift re-roll (`bvu.a()` / overrides), every 150 frames.
-                    unit.drift_timer += 1;
-                    if unit.drift_timer >= combat::DRIFT_REROLL_DIVISOR
-                        || self
+                // Attached riders are moved by the parachute (`update_parachutes`,
+                // which also runs their `bvu.b()` contour/touch hooks); only free
+                // units run `bvu.d()` here.
+                if just_died.is_none() && unit.parachute.is_none() {
+                    // Freefall / standing (`bvu.d()`): drift re-roll + drift move
+                    // only while the freefall counter is at or under the death
+                    // threshold (`bvu.d()` guards both with `f660d <= 9.5`).
+                    if unit.freefall <= combat::FREEFALL_DEATH_FRAMES {
+                        // Drift re-roll (`bvu.a()` / overrides): 1/150 per frame.
+                        if self
                             .world_rng
                             .next_int_bounded(combat::DRIFT_REROLL_DIVISOR)
                             == 0
-                    {
-                        unit.drift_timer = 0;
-                        let kind = unit.kind;
-                        match kind {
-                            UnitKind::Pilot => {
-                                unit.drift = (self.world_rng.next_int_bounded(5) - 2) as f32 / 10.0;
-                            }
-                            UnitKind::DudCarrier => {
-                                unit.drift =
-                                    ((self.world_rng.next_int_bounded(5) - 2) * 2) as f32 / 10.0;
-                            }
-                            UnitKind::GasCarrier => {
-                                let (ux, _) = unit.body.center();
-                                unit.drift = match gun_x {
-                                    None => 0.0,
-                                    Some(gxx) => {
-                                        if gxx < ux {
-                                            -unit.chase_speed
-                                        } else {
-                                            unit.chase_speed
+                        {
+                            match unit.kind {
+                                UnitKind::Pilot => {
+                                    unit.drift =
+                                        (self.world_rng.next_int_bounded(5) - 2) as f32 / 10.0;
+                                }
+                                UnitKind::DudCarrier => {
+                                    unit.drift = ((self.world_rng.next_int_bounded(5) - 2) * 2)
+                                        as f32
+                                        / 10.0;
+                                }
+                                UnitKind::GasCarrier => {
+                                    let (ux, _) = unit.body.center();
+                                    unit.drift = match gun_x {
+                                        None => 0.0,
+                                        Some(gxx) => {
+                                            if gxx < ux {
+                                                -unit.chase_speed
+                                            } else {
+                                                unit.chase_speed
+                                            }
                                         }
-                                    }
-                                };
-                            }
-                        }
-                    }
-                    // Attached units are moved by the parachute (`update_parachutes`).
-                    if unit.parachute.is_some() {
-                        attached = true;
-                    } else {
-                        // Freefall / standing (`bvu.d()`).
-                        if unit.freefall <= combat::FREEFALL_DEATH_FRAMES {
-                            physics::move_horizontal(
-                                &self.terrain,
-                                &mut unit.body,
-                                unit.drift * self.scale,
-                            );
-                        }
-                        let fall = 2.0 * self.difficulty.speed_ratio() * 30.0 * self.scale;
-                        match physics::move_vertical(&self.terrain, &mut unit.body, fall) {
-                            0 => {
-                                if unit.freefall > combat::FREEFALL_DEATH_FRAMES {
-                                    let (x, y) = unit.body.center();
-                                    just_died = Some((x, y, unit.kind));
-                                } else {
-                                    unit.freefall = 0.0;
+                                    };
                                 }
                             }
-                            1 => {
-                                // Below screen: silently removed (`bvu.d()` case 1).
+                        }
+                        physics::move_horizontal(
+                            &self.terrain,
+                            &mut unit.body,
+                            unit.drift * self.scale,
+                        );
+                    }
+                    let fall = 2.0 * self.difficulty.speed_ratio() * 30.0 * self.scale;
+                    match physics::move_vertical(&self.terrain, &mut unit.body, fall) {
+                        0 => {
+                            if unit.freefall > combat::FREEFALL_DEATH_FRAMES {
                                 let (x, y) = unit.body.center();
                                 just_died = Some((x, y, unit.kind));
+                            } else {
+                                unit.freefall = 0.0;
                             }
-                            _ => {}
                         }
-                        if just_died.is_none() {
-                            unit.freefall += 1.0;
-                            if unit.kind == UnitKind::GasCarrier
-                                && self
-                                    .world_rng
-                                    .next_int_bounded(combat::GAS_CARRIER_BLOOD_DIVISOR)
-                                    == 0
-                            {
-                                // blood particles — app layer only
-                            }
+                        1 => {
+                            // Below screen: silently removed (`bvu.d()` case 1).
+                            let (x, y) = unit.body.center();
+                            just_died = Some((x, y, unit.kind));
+                        }
+                        _ => {}
+                    }
+                    if just_died.is_none() {
+                        unit.freefall += 1.0;
+                        if unit.kind == UnitKind::GasCarrier
+                            && self
+                                .world_rng
+                                .next_int_bounded(combat::GAS_CARRIER_BLOOD_DIVISOR)
+                                == 0
+                        {
+                            // blood particles — app layer only
                         }
                     }
                 }
@@ -1210,7 +1211,9 @@ impl GameState {
                 events.push(Event::UnitDied { x, y, kind });
                 continue;
             }
-            if !attached {
+            // Touch resolution (`bvu.d()` → `i()`); attached riders are checked
+            // in `update_parachutes` right after their reposition (`bvu.b()`).
+            if self.units[i].parachute.is_none() {
                 self.unit_touch_checks(i, events);
             }
             if self.units[i].kind == UnitKind::DudCarrier && !self.units[i].dying {
@@ -1257,9 +1260,19 @@ impl GameState {
         }
     }
 
+    /// `bwk.c()` (d/bwk.java:29-41): the 1/200 roll comes first, then the gun
+    /// lookup (`Game.b`, nearest by |Δx| — **no distance gate**, the spec's
+    /// "when the gun is near" is a misnomer), then the 1/2 grenade/rocket
+    /// roll. The grenade spawns at the paragunner's own center (`bvy.a`
+    /// receives `(int) v(), (int) w()`); it is blast-only (`bvy` overrides
+    /// `bvv.c()` with an empty body) and its blast has no thrower exemption
+    /// (`Game.a(x, y, radius)` scans every ground unit, d/Game.java:364-378).
     fn paragunner_fire(&mut self, index: usize, events: &mut Vec<Event>) {
-        let action = combat::paragunner_action(&mut self.world_rng);
-        if action == combat::ParagunnerAction::None {
+        if self
+            .world_rng
+            .next_int_bounded(combat::PARAGUNNER_FIRE_DIVISOR)
+            != 0
+        {
             return;
         }
         let Some(gx) = self.nearest_gun_x() else {
@@ -1269,7 +1282,9 @@ impl GameState {
             return;
         };
         let (ux, uy) = unit.body.center();
-        if action == combat::ParagunnerAction::Grenade {
+        if self.world_rng.next_int_bounded(2) == 0 {
+            // Grenade (`bwk.c()` → `bvy.a`): random angle, magnitude
+            // `(rnd·1.5 + 3)·0.75`, flipped toward the gun, restitution 2.0.
             let angle = self.world_rng.next_float() * std::f32::consts::TAU;
             let magnitude = (self.world_rng.next_float() * 1.5 + 3.0) * 0.75;
             let mut vx = angle.cos() * magnitude;
@@ -1299,11 +1314,20 @@ impl GameState {
                 restitution: 2.0,
             });
         } else {
-            // Rocket aimed at the gun ± 22 px (`bxe.a()` uses `bvh.b(45)`).
+            // Paragun rocket (`bxe.a()`, d/bxe.java:16-23): spawns at the
+            // shooter's center, aimed at the gun ± 22 px (`bvh.b(45)`), with
+            // the shooter recorded so `bvo.d()` spares it.
             let tx = gx + self.world_rng.next_bounded_centered(45) as f32;
             let ty = self.gun.as_ref().map(|g| g.body.center().1).unwrap_or(0.0)
                 + self.world_rng.next_bounded_centered(45) as f32;
-            self.spawn_enemy_bullet(ux, uy, tx, ty, ProjectileKind::ChopperBullet, Some(index));
+            self.spawn_enemy_bullet(
+                ux,
+                uy,
+                tx,
+                ty,
+                ProjectileKind::ChopperBullet,
+                Some(ProjectileShooter::Unit(index)),
+            );
         }
         events.push(Event::ChopperFired {
             x: ux,
@@ -1328,55 +1352,81 @@ impl GameState {
     // ------------------------------------------------------------------
     // Parachutes (misc list `bwj`)
 
-    fn update_parachutes(&mut self, _events: &mut Vec<Event>) {
+    fn update_parachutes(&mut self, events: &mut Vec<Event>) {
         for i in 0..self.units.len() {
-            let Some(unit) = self.units.get_mut(i) else {
-                continue;
-            };
-            let Some(parachute) = unit.parachute.as_mut() else {
-                continue;
-            };
-            if unit.dying {
-                continue;
-            }
-            // `bwj.d()`: drift re-roll 1/10 per frame, slow descent, detach on
-            // rocket/bullet/bomb hits.
-            if self.world_rng.next_int_bounded(10) == 0 {
-                parachute.drift = (self.world_rng.next_int_bounded(5) - 2) as f32 / 10.0;
-            }
-            let fall = 0.3 * self.difficulty.speed_ratio() * 30.0 * self.scale;
-            let r =
-                physics::move_vertical_aggressive(&self.terrain, &mut parachute.body, fall, false);
-            if r == 1 {
-                parachute.body.y -= fall; // keep the pair on-screen
-            }
-            physics::move_horizontal(
-                &self.terrain,
-                &mut parachute.body,
-                parachute.drift * self.scale,
-            );
-            // Reposition the rider under the parachute center.
-            let (px, py) = parachute.body.center();
-            let (uw, uh) = (unit.body.w, unit.body.h);
-            unit.body.x = px - uw as f32 / 2.0;
-            unit.body.y = py + parachute.body.h as f32 / 2.0 - uh as f32 / 2.0;
-            // Shot-off parachute: player rocket, chopper rocket, or any bomb.
-            let hit = self.projectiles.iter().any(|p| {
-                matches!(
-                    p.kind,
-                    ProjectileKind::PlayerRocket { .. } | ProjectileKind::ChopperRocket
-                ) && p.body.intersects(&parachute.body)
-            }) || self
-                .bombs
-                .iter()
-                .any(|b| b.body.intersects(&parachute.body));
-            if hit {
-                // `bwj.a()`: detach the rider, pop the parachute.
-                if let Some(unit) = self.units.get_mut(i) {
-                    unit.parachute = None;
+            let mut popped = false;
+            {
+                let Some(unit) = self.units.get_mut(i) else {
+                    continue;
+                };
+                let Some(parachute) = unit.parachute.as_mut() else {
+                    continue;
+                };
+                if unit.dying {
+                    continue;
                 }
-                // The rider keeps its position and starts freefalling.
+                // `bwj.d()`: drift re-roll 1/10 per frame, slow descent, detach
+                // on rocket/bullet/bomb hits.
+                if self.world_rng.next_int_bounded(10) == 0 {
+                    parachute.drift = (self.world_rng.next_int_bounded(5) - 2) as f32 / 10.0;
+                }
+                let fall = 0.3 * self.difficulty.speed_ratio() * 30.0 * self.scale;
+                let r = physics::move_vertical_aggressive(
+                    &self.terrain,
+                    &mut parachute.body,
+                    fall,
+                    false,
+                );
+                if r == 1 {
+                    parachute.body.y -= fall; // keep the pair on-screen
+                }
+                physics::move_horizontal(
+                    &self.terrain,
+                    &mut parachute.body,
+                    parachute.drift * self.scale,
+                );
+                // Shot-off parachute (`bwj.d()` collision scan → `bwj.a()`):
+                // player rocket, chopper rocket, fire patch, or any bomb pops
+                // the chute; the rider detaches and snaps up (`bvu.e()` →
+                // `bwh.A()`) and starts freefalling from 0.
+                let hit = self.projectiles.iter().any(|p| {
+                    matches!(
+                        p.kind,
+                        ProjectileKind::PlayerRocket { .. } | ProjectileKind::ChopperRocket
+                    ) && p.body.intersects(&parachute.body)
+                }) || self
+                    .bombs
+                    .iter()
+                    .any(|b| b.body.intersects(&parachute.body));
+                if hit {
+                    unit.parachute = None;
+                    physics::snap_up(&self.terrain, &mut unit.body);
+                    popped = true;
+                }
             }
+            if !popped {
+                // `bwh.s()` → `bvu.b()`: reposition the rider under the
+                // parachute center, then detach when its contour touches
+                // terrain (`bvu.e()` → `bwj.a()` + `bwh.A()` snap-up). The
+                // freefall counter stays 0 while attached, so a landed
+                // parachutist is a normal standing unit — capturable,
+                // gas-carrier touch kills, etc.
+                let unit = &mut self.units[i];
+                if let Some(parachute) = unit.parachute.as_ref() {
+                    let (px, py) = parachute.body.center();
+                    let (uw, uh) = (unit.body.w, unit.body.h);
+                    unit.body.x = px - uw as f32 / 2.0;
+                    unit.body.y = py + parachute.body.h as f32 / 2.0 - uh as f32 / 2.0;
+                    let (fx, fy) = unit.body.contour_points()[0];
+                    if self.terrain.is_solid(fx as i32, fy as i32) {
+                        unit.parachute = None;
+                        physics::snap_up(&self.terrain, &mut unit.body);
+                    }
+                }
+            }
+            // Touch resolution for attached / just-landed / just-popped riders
+            // (`bvu.b()` → `i()`), on the freshly repositioned body.
+            self.unit_touch_checks(i, events);
         }
     }
 
@@ -1414,6 +1464,10 @@ impl GameState {
                 );
                 plane_kind = Some(plane.kind);
                 if plane.kind == PlaneKind::Supply {
+                    // `bxa` (d/bxa.java) drops its crate ONLY when destroyed
+                    // mid-air (`c_()` → `n()`); there is no mid-crossing drop
+                    // in the original (`m()` is overridden empty, `a()` too),
+                    // so an undisturbed crossing just leaves the screen.
                     // Only retire after crossing the *far* edge (never while
                     // still approaching from the off-screen spawn margin).
                     let exited_far = (plane.dir > 0.0 && plane.body.x > self.width as f32 + 100.0)
@@ -1574,6 +1628,8 @@ impl GameState {
         let tx = gx + self.world_rng.next_bounded_centered(jitter) as f32;
         let ty = gy + self.world_rng.next_bounded_centered(jitter) as f32;
         let rocket = plane.kind == PlaneKind::RocketChopper;
+        // Plane-fired chopper projectiles carry no unit owner (`bvp.m()` /
+        // `bws.m()` pass none) — they kill every ground unit they touch.
         self.spawn_enemy_bullet(
             cx,
             cy,
@@ -1584,7 +1640,7 @@ impl GameState {
             } else {
                 ProjectileKind::ChopperBullet
             },
-            Some(index),
+            Some(ProjectileShooter::Plane(index)),
         );
         events.push(Event::ChopperFired {
             x: cx,
@@ -1601,7 +1657,7 @@ impl GameState {
         tx: f32,
         ty: f32,
         kind: ProjectileKind,
-        shooter: Option<usize>,
+        shooter: Option<ProjectileShooter>,
     ) {
         let size = match kind {
             ProjectileKind::ChopperRocket => sizes::ROCKET,
@@ -1697,7 +1753,7 @@ impl GameState {
         }
     }
 
-    /// `bvk.c_()` — mid-air fireball destruction (bullets, EMP).
+    /// `bvk.c_()` — mid-air fireball destruction (bullets, supply-plane hits).
     fn destroy_plane_fireball(&mut self, index: usize, events: &mut Vec<Event>) {
         let (px, py, radius, drop_crate) = {
             let Some(plane) = self.planes.get_mut(index) else {
@@ -1709,7 +1765,14 @@ impl GameState {
             (c.0, c.1, plane.body.w as f32 / 2.0, had_crate)
         };
         if drop_crate {
-            self.spawn_crate(px, py, events);
+            // `bxa.n()` (d/bxa.java:24-44): the crate drops at the plane's x
+            // clamped so it stays on screen — the clamp band is the crate
+            // sprite half-width (`bxi.L()` is supplycrate.png) to screen
+            // width minus the same. The original drops the crate only here
+            // (on mid-air destruction), never on mid-crossing flight.
+            let half = (sizes::CRATE.0 as f32 * self.scale) / 2.0;
+            let cx = px.max(half).min(self.width as f32 - half - 1.0);
+            self.spawn_crate(cx, py, events);
         }
         events.push(Event::Explosion {
             x: px,
@@ -1730,7 +1793,6 @@ impl GameState {
     fn start_plane_crash(&mut self, index: usize, events: &mut Vec<Event>) {
         let on_fire;
         let eject_at;
-        let drop_crate;
         {
             let Some(plane) = self.planes.get_mut(index) else {
                 return;
@@ -1745,14 +1807,8 @@ impl GameState {
             plane.crash_spin = combat::CRASH_SPIN;
             plane.hovering = false;
             on_fire = plane.on_fire;
-            drop_crate = plane.has_crate;
-            plane.has_crate = false;
             eject_at = Some((px, py));
             events.push(Event::PlaneCrashStarted { x: px, y: py });
-        }
-        if drop_crate {
-            let (px, py) = eject_at.unwrap();
-            self.spawn_crate(px, py, events);
         }
         if combat::pilot_ejects(&mut self.world_rng, on_fire) {
             let (px, py) = eject_at.unwrap();
@@ -1760,11 +1816,20 @@ impl GameState {
         }
     }
 
-    /// `Game.g()` — EMP: every on-screen aircraft catches fire and crashes.
+    /// `Game.g()` (Game.java:393-403) — EMP: every aircraft whose body
+    /// overlaps the `[-10, width+10]` band calls `bvk.a()` — `f = true`
+    /// (on fire) then `c()` = catch fire and start the spin crash; the planes
+    /// crash into the terrain afterwards rather than instantly exploding
+    /// (`bvk.c()` line 99: `bvh.a(i) != 0 || this.f` suppresses the pilot
+    /// eject, so EMP-fired planes never eject). Supply planes are immune:
+    /// `bxa.a()` (d/bxa.java:10-12) is an empty override.
     fn emp_explode_all_planes(&mut self, events: &mut Vec<Event>) {
         let targets: Vec<usize> = (0..self.planes.len())
             .filter(|&i| {
                 let plane = &self.planes[i];
+                if plane.kind == PlaneKind::Supply {
+                    return false;
+                }
                 let left = plane.body.x;
                 let right = left + plane.body.w as f32;
                 right >= -10.0 && left <= self.width as f32 + 10.0
@@ -1783,7 +1848,7 @@ impl GameState {
     // Bullets hitting planes (`bvk.a(bwq)`)
 
     fn bullet_hits_plane(&mut self, plane_index: usize, events: &mut Vec<Event>) {
-        let (crashing, flak, cooldown_left, px, py) = {
+        let (crashing, flak, cooldown_left, px, py, supply) = {
             let Some(plane) = self.planes.get(plane_index) else {
                 return;
             };
@@ -1794,6 +1859,7 @@ impl GameState {
                 plane.flak_cooldown,
                 c.0,
                 c.1,
+                plane.kind == PlaneKind::Supply,
             )
         };
         if crashing {
@@ -1811,7 +1877,12 @@ impl GameState {
             });
             return;
         }
-        if self.world_rng.next_int_bounded(8) == 0 {
+        // `bvk.a(bwq)` (d/bvk.java:58-70): the crash roll is consumed for every
+        // plane. A supply plane never spins into a crash — `bxa.c()` overrides
+        // the catch-fire hook with `c_()` (d/bxa.java:46-49), so any hit is an
+        // immediate fireball that drops its crate.
+        let catch_fire = self.world_rng.next_int_bounded(8) == 0;
+        if catch_fire && !supply {
             self.start_plane_crash(plane_index, events);
         } else {
             self.destroy_plane_fireball(plane_index, events);
@@ -1848,23 +1919,36 @@ impl GameState {
                     continue;
                 }
                 1 => {
+                    // Below-screen exit (`bvm.d()` case 1): removed at once
+                    // once the top has entered the screen — no dud fuse, no
+                    // lingering, no `nuke_dud` rendering.
                     if self.bombs[i].body.y > 0.0 {
-                        self.bombs[i].disarmed = true; // removal marker (dud flag reuse)
-                        self.bombs[i].dud = true;
-                        self.bombs[i].fuse_ticks = -1;
+                        self.bombs[i].removed = true;
                     }
                     continue;
                 }
                 _ => {}
             }
-            // Touching a ground unit mid-air kills it and explodes.
-            if let Some(unit_index) = self.bomb_touches_unit(i) {
+            // Touching a ground unit mid-air kills it and explodes
+            // (`bvm.d()` → `Game.j()`, which scans the `bwt` list — the gun is
+            // a `bwt` and sits first in it, so it is checked first).
+            if self.gun_touches_bomb(i) {
+                self.kill_gun(events);
+                self.explode_bomb(i, false, events);
+            } else if let Some(unit_index) = self.bomb_touches_unit(i) {
                 self.kill_unit(unit_index, events);
                 self.explode_bomb(i, false, events);
             }
         }
-        // Remove bombs marked via fuse_ticks == -1.
-        self.bombs.retain(|b| b.fuse_ticks != -1);
+        self.bombs.retain(|b| !b.removed && b.fuse_ticks != -1);
+    }
+
+    /// `bvm.d()` → `Game.j(bwh)`: the gun is a `bwt` in the ground-unit list.
+    fn gun_touches_bomb(&self, bomb_index: usize) -> bool {
+        self.gun
+            .as_ref()
+            .map(|g| g.body.intersects(&self.bombs[bomb_index].body))
+            .unwrap_or(false)
     }
 
     fn bomb_touches_unit(&self, bomb_index: usize) -> Option<usize> {
@@ -1879,22 +1963,25 @@ impl GameState {
 
     fn update_dud_bomb(&mut self, index: usize, events: &mut Vec<Event>) {
         let mut explode = false;
-        let mut removed = false;
+        // `bvm.c()` (d/bvm.java:82-95): ANY ground-unit touch starts the fuse
+        // — `Game.j(bwh)` scans the whole `bwt` list, so the gun, pilots and
+        // paragunners all count. Touching never detonates a dud early; it
+        // only arms the 3 s countdown (`g()`), which plays the first tick.
+        let touching = self.gun_touches_bomb(index) || self.bomb_touches_unit(index).is_some();
         {
             let bomb = &mut self.bombs[index];
             bomb.spin += 0.1;
             bomb.body.rotation = bomb.spin;
             if !bomb.fuse_started {
-                // Gun touch starts the 2 s fuse (`bvm.g()`).
-                let touching = self
-                    .gun
-                    .as_ref()
-                    .filter(|g| !g.dying && !g.drowning)
-                    .map(|g| bomb.body.intersects(&g.body))
-                    .unwrap_or(false);
                 if touching {
                     bomb.fuse_started = true;
                     bomb.fuse_ticks = combat::DUD_FUSE_TICKS;
+                    let (bx, by) = bomb.body.center();
+                    events.push(Event::DudBombTick {
+                        x: bx,
+                        y: by,
+                        seconds_left: 2,
+                    });
                 }
             } else {
                 bomb.fuse_ticks -= 1;
@@ -1903,7 +1990,7 @@ impl GameState {
                     events.push(Event::DudBombTick {
                         x: bx,
                         y: by,
-                        seconds_left: (bomb.fuse_ticks + 24) / 25,
+                        seconds_left: (bomb.fuse_ticks + 24) / 25 - 1,
                     });
                 }
                 if bomb.fuse_ticks <= 0 {
@@ -1911,18 +1998,14 @@ impl GameState {
                 }
             }
             if !explode {
+                // A fused dud keeps falling (`bvm.c()`); the below-screen exit
+                // (`bvm.c()` case 1) removes it outright.
                 let fall = bomb.speed * self.scale;
-                match physics::move_vertical_aggressive(&self.terrain, &mut bomb.body, fall, true) {
-                    0 => {}
-                    1 if bomb.body.y > 0.0 => {
-                        removed = true;
-                    }
-                    _ => {}
+                if physics::move_vertical_aggressive(&self.terrain, &mut bomb.body, fall, true) == 1
+                {
+                    bomb.removed = true;
                 }
             }
-        }
-        if removed {
-            self.bombs[index].fuse_ticks = -1; // removal marker
         }
         if explode {
             self.explode_bomb(index, false, events);
@@ -1930,7 +2013,8 @@ impl GameState {
     }
 
     fn update_disarmed_nuke(&mut self, index: usize, events: &mut Vec<Event>) {
-        // `bwf.d()` — a disarmed nuke waiting to be touched spawns a crate.
+        // `bwf.d()` (d/bwf.java:42-56): the gun touching a disarmed nuke
+        // trades the warhead for a supply crate 250 px above and removes it.
         let touch = self
             .gun
             .as_ref()
@@ -1942,18 +2026,65 @@ impl GameState {
             events.push(Event::NukeWarheadTraded { x: nx, y: ny });
             self.show_text(TXT_WARHEAD_TRADED, nx, ny, 12, events);
             self.spawn_crate(nx, ny - 250.0 * self.scale, events);
-            self.bombs[index].fuse_ticks = -1; // removal marker
+            self.bombs[index].removed = true;
             return;
         }
-        // Disarmed nukes keep ticking down visually then vanish quietly.
-        self.bombs[index].fuse_ticks -= 1;
-        if self.bombs[index].fuse_ticks <= -100 {
-            self.bombs[index].fuse_ticks = -1;
+        let unit_touch = self.bomb_touches_unit(index).is_some();
+        let mut explode = false;
+        {
+            let bomb = &mut self.bombs[index];
+            // `bvm.c()` — the disarmed nuke keeps falling (it lands and waits
+            // forever for the gun; there is no timed vanish in the original).
+            // A ground-unit touch starts the dud fuse (`bvm.c()` → `g()`),
+            // whose expiry detonates it into uranium fallout (`bwf.a(boolean)`).
+            if bomb.fuse_started {
+                bomb.fuse_ticks -= 1;
+                if bomb.fuse_ticks % 25 == 0 && bomb.fuse_ticks > 0 {
+                    let (bx, by) = bomb.body.center();
+                    events.push(Event::DudBombTick {
+                        x: bx,
+                        y: by,
+                        seconds_left: (bomb.fuse_ticks + 24) / 25 - 1,
+                    });
+                }
+                if bomb.fuse_ticks <= 0 {
+                    explode = true;
+                }
+            } else if unit_touch {
+                bomb.fuse_started = true;
+                bomb.fuse_ticks = combat::DUD_FUSE_TICKS;
+                let (bx, by) = bomb.body.center();
+                events.push(Event::DudBombTick {
+                    x: bx,
+                    y: by,
+                    seconds_left: 2,
+                });
+            }
+            if !explode {
+                bomb.spin += 0.1;
+                bomb.body.rotation = bomb.spin;
+                let fall = bomb.speed * self.scale;
+                if physics::move_vertical_aggressive(&self.terrain, &mut bomb.body, fall, true) == 1
+                {
+                    // Below-screen exit (`bvm.c()` case 1): gone for good.
+                    bomb.removed = true;
+                }
+            }
+        }
+        if explode {
+            self.explode_bomb(index, false, events);
         }
     }
 
     /// `bvm.a(boolean)` + subclass overrides.
     /// Detonate a bomb (test hook; runs inside `tick`).
+    ///
+    /// The `with_crater` flag is kept for call-site parity but is only the
+    /// *particle palette* selector in the original (`bvm.a(boolean)`,
+    /// d/bvm.java:120-131): BOTH branches run `game.c.a(x, y, radius, false)`
+    /// → `bve.a(x, y, r, z)` → `bzf.a(x, y, r, 1, true)` (carve) — so the
+    /// crater is dug on every bomb explosion, including the mid-air
+    /// unit-touch detonation (the spec's "explodes without crater" is wrong).
     pub fn explode_bomb(&mut self, index: usize, _with_crater: bool, events: &mut Vec<Event>) {
         let (kind, cx, cy) = {
             let bomb = &self.bombs[index];
@@ -2040,13 +2171,10 @@ impl GameState {
                 });
             }
             BombKind::Nuke => {
-                // Ground hit → uranium detonation (`bwf` → `bwg`).
-                events.push(Event::Explosion {
-                    x: cx,
-                    y: cy,
-                    radius,
-                    kind: ExplosionKind::NukeAir,
-                });
+                // Ground/fuse detonation (`bwf.a(boolean)`, d/bwf.java:21-27):
+                // remove + spawn uranium fallout only — the crater and the
+                // first sound come from the fallout timeline itself
+                // (`bwg.a()` at frame 1), so no separate explosion event.
                 self.fallout.push(crate::entities::Fallout {
                     x: cx as i32,
                     y: cy as i32,
@@ -2067,8 +2195,8 @@ impl GameState {
             }
         }
         // Crater + kill radius (`bvm.a(boolean)` tail): plain, napalm and
-        // cluster bombs dig and kill; gas bursts and nukes spawn their effects
-        // instead (handled above).
+        // cluster bombs dig and kill; gas bursts spawn their clouds instead
+        // (handled above; nukes hand off to the fallout timeline).
         if matches!(
             kind,
             BombKind::Regular | BombKind::Napalm | BombKind::Cluster
@@ -2077,7 +2205,7 @@ impl GameState {
                 .dig(cx as i32, cy as i32, radius as i32, DigOp::Carve, false);
             self.radius_kill(cx, cy, radius, events);
         }
-        self.bombs[index].fuse_ticks = -1; // removal marker
+        self.bombs[index].removed = true;
     }
 
     /// Center-distance radius kill (test/app hook; `Game.a(x, y, radius)`).
@@ -2116,6 +2244,59 @@ impl GameState {
             speed: self.difficulty.speed_ratio() * 25.0,
         });
         events.push(Event::CrateDropped { x, y });
+    }
+
+    /// `bwm.h()` (d/bwm.java:124-133) — death/drown respawn. The upgrade-loss
+    /// roll (`bwm.P()`, d/bwm.java:135-165) runs FIRST, while the gun still
+    /// sits at its death position, then the stats reset and the gun
+    /// repositions at the screen center. `P()` strips at most one upgrade:
+    /// 1/3 boots (max jumps back to 2), else 1/2 armor, else one extra rocket.
+    fn reset_gun(&mut self, events: &mut Vec<Event>) {
+        let loss = {
+            let Some(gun) = self.gun.as_ref() else {
+                return;
+            };
+            combat::upgrade_loss(
+                &mut self.world_rng,
+                gun.has_unlimited_jumps(),
+                gun.piercing,
+                gun.ammo,
+            )
+        };
+        let Some(gun) = self.gun.as_mut() else {
+            return;
+        };
+        match loss {
+            UpgradeLoss::Boots => {
+                gun.max_jumps = 2;
+            }
+            UpgradeLoss::Armor => {
+                gun.piercing = false;
+            }
+            UpgradeLoss::Rocket => {
+                gun.ammo = (gun.ammo - 1).max(1);
+            }
+            UpgradeLoss::None => {}
+        }
+        if loss != UpgradeLoss::None {
+            events.push(Event::UpgradeLost { loss });
+        }
+        gun.body.x = self.width as f32 / 2.0 - gun.body.w as f32 / 2.0;
+        gun.body.y = 0.0;
+        gun.body.rotation = 0.0;
+        gun.hp = combat::HP;
+        gun.blink = 100;
+        gun.jumps_left = gun.max_jumps;
+        gun.jump_vx = 0.0;
+        gun.jump_vy = 1.0;
+        gun.airborne = false;
+        gun.walk_vel = 0.0;
+        gun.dying = false;
+        gun.drowning = false;
+        gun.anim_ticks = 0;
+        gun.dig_cursor = None;
+        gun.rockets_in_air = 0;
+        gun.rocket_cooldown = 0;
     }
 
     // ------------------------------------------------------------------
@@ -2328,6 +2509,10 @@ impl GameState {
                 self.effects[i].set_removed();
             }
             if let Some(at) = grenade_blast.take() {
+                // Grenade blast (`bvy.e()`, d/bvy.java:38-43): 45‰ radius,
+                // `Game.a(x, y, radius)` kills every ground unit whose center
+                // is inside — including the thrower if the grenade comes back
+                // (no shooter exemption exists in the original).
                 let radius = combat::GRENADE_RADIUS * self.scale;
                 events.push(Event::Explosion {
                     x: at.0,
@@ -2337,11 +2522,15 @@ impl GameState {
                 });
                 self.radius_kill(at.0, at.1, radius, events);
             }
-            // Touch effects for the still-live effect.
-            let body_copy = self.effects[i].touch_body();
-            if let Some(body) = body_copy {
-                let kills = !matches!(self.effects[i], Effect::GasCloud { .. });
-                self.effect_body_touch(&body, kills, events);
+            // Touch effects for the still-live effect. Grenades have none:
+            // `bvy` overrides `bvv.c()` with an empty body (d/bvy.java:12-14),
+            // so a grenade only ever damages through its blast (spec §8.2).
+            if !matches!(self.effects[i], Effect::Grenade { .. }) {
+                let body_copy = self.effects[i].touch_body();
+                if let Some(body) = body_copy {
+                    let kills = !matches!(self.effects[i], Effect::GasCloud { .. });
+                    self.effect_body_touch(&body, kills, events);
+                }
             }
         }
         self.effects.retain(|e| !e.is_removed());
@@ -2545,7 +2734,7 @@ impl GameState {
                         }
                         if !ints_plane && !ints_unit && !ints_chute {
                             for (bi, bomb) in self.bombs.iter().enumerate() {
-                                if bomb.fuse_ticks == -1 {
+                                if bomb.removed {
                                     continue;
                                 }
                                 if p.body.intersects(&bomb.body) {
@@ -2561,8 +2750,16 @@ impl GameState {
                         )
                     }
                     ProjectileKind::ChopperRocket | ProjectileKind::ChopperBullet => {
+                        // `bvo.d()` / `bwr.d()` (`Game.j(bwh)`): the first
+                        // colliding ground unit dies — except the paragun's
+                        // own shooter (`bvo.b`, d/bvo.java:31-40 skips
+                        // `bwtVarJ == this.b`). Plane-fired projectiles carry
+                        // no unit owner and spare nobody.
                         for (ui, unit) in self.units.iter().enumerate() {
-                            if !unit.dying && p.body.intersects(&unit.body) {
+                            if unit.dying || p.shooter == Some(ProjectileShooter::Unit(ui)) {
+                                continue;
+                            }
+                            if p.body.intersects(&unit.body) {
                                 ints_unit = true;
                                 ui_hit = ui;
                                 break;
@@ -2610,9 +2807,12 @@ impl GameState {
                                 radius: 20.0 * self.scale,
                                 kind: ExplosionKind::Gas,
                             });
-                            self.bombs[bomb_index].fuse_ticks = -1;
+                            self.bombs[bomb_index].removed = true;
                         } else if matches!(self.bombs[bomb_index].kind, BombKind::Nuke) {
-                            // Air burst → disarm (`bwf.a()`), always.
+                            // Air burst → disarm, ALWAYS (`bwf.a()`,
+                            // d/bwf.java:33: `bvh.a(1) == 0` is nextInt(1) and
+                            // therefore always true — the spec's 50% guess was
+                            // wrong).
                             let (nx, ny) = self.bombs[bomb_index].body.center();
                             self.bombs[bomb_index].disarmed = true;
                             self.bombs[bomb_index].dud = true;
@@ -2620,7 +2820,7 @@ impl GameState {
                             self.one_time_text(TXT_DISARMED, nx, ny, 12, events);
                         } else {
                             // Live bombs silently vanish (`bwp/bwd/bvr.a()`).
-                            self.bombs[bomb_index].fuse_ticks = -1;
+                            self.bombs[bomb_index].removed = true;
                         }
                         if !piercing {
                             self.remove_projectile(i);
@@ -2698,7 +2898,7 @@ impl GameState {
 
     fn bomb_within(&self, x: f32, y: f32, radius: f32) -> Option<usize> {
         for (i, b) in self.bombs.iter().enumerate() {
-            if b.fuse_ticks == -1 {
+            if b.removed {
                 continue;
             }
             let (bx, by) = b.body.center();
@@ -2766,6 +2966,12 @@ impl GameState {
                 true
             }
             CrateKind::ArmorPiercing => {
+                // `bwx.a()` (d/bwx.java:9-22): already armored → the crate is
+                // rejected outright (`if (bwmVar.a().i()) return false;`) — it
+                // does NOT act as an Extra Rocket (the spec's §8.5.3 claim is
+                // wrong; the label-swap path only triggers when not armored
+                // with more than 2 rockets, where the ammo is capped at 2 and
+                // the crate stays on the ground with the Extra-Rocket label).
                 if gun.piercing {
                     return false;
                 }
@@ -2884,6 +3090,11 @@ impl GameState {
     // Texts
 
     fn update_texts(&mut self, events: &mut Vec<Event>) {
+        // `bwa` (d/bwa.java:18-36): speed multiplier `v = e()·10`, step `c = −1`
+        // applied each frame through the aggressive vertical move
+        // `a(this.c, true)` → `u += v·c·d()` — the rise is `ratio·10·scale`
+        // px/frame (difficulty-dependent), NOT the flat 1 px/frame the spec
+        // claims. Lifetime 100 frames.
         for t in &mut self.texts {
             t.y -= 1.0 * self.difficulty.speed_ratio() * 10.0 * self.scale;
             t.ticks -= 1;
@@ -2918,26 +3129,6 @@ fn kill_unit_mark(unit: &mut Unit) {
     unit.anim_ticks = 0;
     unit.dead_anim = 100;
     unit.parachute = None;
-}
-
-/// `bwm.h()` — respawn stats reset (upgrade losses applied by the caller).
-fn reset_gun(gun: &mut Gun, width: i32) {
-    gun.body.x = width as f32 / 2.0 - gun.body.w as f32 / 2.0;
-    gun.body.y = 0.0;
-    gun.body.rotation = 0.0;
-    gun.hp = combat::HP;
-    gun.blink = 100;
-    gun.jumps_left = gun.max_jumps;
-    gun.jump_vx = 0.0;
-    gun.jump_vy = 1.0;
-    gun.airborne = false;
-    gun.walk_vel = 0.0;
-    gun.dying = false;
-    gun.drowning = false;
-    gun.anim_ticks = 0;
-    gun.dig_cursor = None;
-    gun.rockets_in_air = 0;
-    gun.rocket_cooldown = 0;
 }
 
 #[cfg(test)]

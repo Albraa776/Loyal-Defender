@@ -17,8 +17,11 @@ use macroquad::text::Font;
 
 use crate::theme;
 
-/// Every gameplay/menu sound shipped in `assets/sfx` (no extension).
-pub const SFX_FILES: [&str; 32] = [
+/// Every gameplay/menu sound eagerly decoded at startup, shipped in
+/// `assets/sfx` (no extension). The two theme loops are NOT here — they are
+/// large (tens of MB of decoded PCM) and load lazily via [`MUSIC_FILES`] to
+/// keep startup memory low on 2 GB Android Go devices.
+pub const SFX_FILES: [&str; 30] = [
     "bombexplosion",
     "bullethitsground",
     "clusterbombexplosion",
@@ -49,10 +52,13 @@ pub const SFX_FILES: [&str; 32] = [
     "ui_hover",
     "ui_select",
     "bomb_whistle",
-    // Longer music loops decoded last so SFX progress updates rapidly.
-    "menu_theme_loop",
-    "game_theme_loop",
 ];
+
+/// Music loops decoded lazily on FIRST use of their slot (menu theme when the
+/// menu is entered, game theme when a match starts); when the music slot
+/// switches, the previous loop's decoded PCM is dropped so at most one loop
+/// stays resident (see `audio::Audio::set_music`).
+pub const MUSIC_FILES: [&str; 2] = ["menu_theme_loop", "game_theme_loop"];
 
 /// CPU-side PNGs cached once for [`crate::render::TerrainRenderer`].
 /// Caching avoids re-reading PNGs from the APK on every match (which also
@@ -169,6 +175,9 @@ pub struct Assets {
     tex: HashMap<&'static str, Texture2D>,
     terrain_images: HashMap<&'static str, Image>,
     sfx: HashMap<&'static str, Option<Sound>>,
+    /// Music loops (`MUSIC_FILES`), decoded on demand — `None` marks a track
+    /// whose decode failed (silence, like missing SFX).
+    music: HashMap<&'static str, Option<Sound>>,
 }
 
 /// Draw a responsive loading screen so the first frame appears immediately on
@@ -285,11 +294,6 @@ impl Assets {
 
         let mut sfx = HashMap::with_capacity(SFX_FILES.len());
         for (idx, name) in SFX_FILES.iter().enumerate() {
-            let is_music = matches!(*name, "menu_theme_loop" | "game_theme_loop");
-            if is_music {
-                draw_loading_frame(Some(&font), done as f32 / total, "LOADING MUSIC...");
-                next_frame().await;
-            }
             let ogg = load_sound(&format!("sfx/{name}.ogg")).await;
             let sound = match ogg {
                 Ok(s) => Some(s),
@@ -297,7 +301,7 @@ impl Assets {
             };
             sfx.insert(*name, sound);
             done += 1;
-            if is_music || idx % 4 == 3 {
+            if idx % 4 == 3 {
                 draw_loading_frame(Some(&font), done as f32 / total, "LOADING AUDIO...");
                 next_frame().await;
             }
@@ -311,6 +315,7 @@ impl Assets {
             tex,
             terrain_images,
             sfx,
+            music: HashMap::new(),
         }
     }
 
@@ -331,6 +336,45 @@ impl Assets {
     /// without audio assets).
     pub fn sound(&self, name: &str) -> Option<&Sound> {
         self.sfx.get(name).and_then(|s| s.as_ref())
+    }
+
+    /// Sound lookup across the eager SFX set and the lazy music set.
+    pub fn any_sound(&self, name: &str) -> Option<&Sound> {
+        if let Some(s) = self.sfx.get(name).and_then(|s| s.as_ref()) {
+            return Some(s);
+        }
+        self.music.get(name).and_then(|s| s.as_ref())
+    }
+
+    /// Whether `name` already has a decoded sample resident (eager SFX or a
+    /// music loop decoded by a previous `decode_music`).
+    pub fn sound_resident(&self, name: &str) -> bool {
+        self.any_sound(name).is_some()
+    }
+
+    /// Decode one music loop on FIRST use (lazy). Returns `None` when the
+    /// track is missing/unreadable (silence). The decoded PCM stays resident
+    /// until [`Assets::drop_music`] frees it when the music slot switches.
+    pub async fn decode_music(&mut self, name: &'static str) -> Option<&Sound> {
+        debug_assert!(
+            MUSIC_FILES.contains(&name),
+            "unknown lazy music track {name}"
+        );
+        if !self.music.contains_key(name) {
+            let ogg = load_sound(&format!("sfx/{name}.ogg")).await;
+            let sound = match ogg {
+                Ok(s) => Some(s),
+                Err(_) => load_sound(&format!("sfx/{name}.wav")).await.ok(),
+            };
+            self.music.insert(name, sound);
+        }
+        self.music.get(name).and_then(|s| s.as_ref())
+    }
+
+    /// Drop a decoded music loop. Only one theme loop stays resident at a
+    /// time: dropping keeps startup/mid-game memory bounded on 2 GB devices.
+    pub fn drop_music(&mut self, name: &'static str) {
+        self.music.remove(name);
     }
 }
 
@@ -384,13 +428,24 @@ mod tests {
     #[test]
     fn every_registered_sound_exists_as_wav_or_ogg() {
         let sfx_dir = assets_root().join("sfx");
-        for name in SFX_FILES {
+        for name in SFX_FILES.iter().chain(MUSIC_FILES.iter()) {
             let wav = sfx_dir.join(format!("{name}.wav"));
             let ogg = sfx_dir.join(format!("{name}.ogg"));
             assert!(
                 wav.exists() || ogg.exists(),
                 "missing sound sfx/{name}.wav (or .ogg)"
             );
+            // Validate whichever extension(s) exist on disk. The loader opens
+            // `.ogg` first and falls back to `.wav`, so malformed OGG bytes
+            // would panic quad-snd on the device at first use — hence the
+            // strict "OggS" magic check.
+            if ogg.exists() {
+                let bytes = std::fs::read(&ogg).unwrap();
+                assert!(
+                    bytes.len() > 64 && &bytes[..4] == b"OggS",
+                    "sfx/{name}.ogg is not a valid OggS container (quad-snd would panic at load)"
+                );
+            }
             if wav.exists() {
                 let bytes = std::fs::read(&wav).unwrap();
                 assert!(
@@ -399,5 +454,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn music_loops_are_not_in_the_eager_sfx_set() {
+        // The lazy-memory fix depends on the two theme loops being excluded
+        // from the eagerly decoded startup set.
+        for name in MUSIC_FILES {
+            assert!(
+                !SFX_FILES.contains(&name),
+                "{name} must stay lazy (decoded on first slot use), not eager"
+            );
+        }
+        assert_eq!(MUSIC_FILES, ["menu_theme_loop", "game_theme_loop"]);
     }
 }

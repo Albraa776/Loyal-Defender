@@ -3,8 +3,10 @@ name: Release (APK + source ZIP)
 # Builds the signed universal Android APK (arm64-v8a + armeabi-v7a + x86_64 + x86)
 # and a source ZIP on every push to main, manual dispatch, and v* tags.
 # Verifies APK integrity (manifest, DEX 035 for API 21+, 16 KB ELF alignment,
-# matching native library names, audio/art assets) and boots it on an Android 9
-# (API 28) emulator to guarantee zero launch crashes.
+# matching native library names, audio/art assets) and boots it on an emulator
+# matrix — Android 5.1 (API 22 x86), Android 9 (API 28 x86_64) and Android 14
+# (API 34 x86_64, google_apis) — driving the real UI and asserting zero fatal
+# errors (scripts/android_smoke_test.sh).
 # Tag pushes additionally publish a GitHub Release with both files attached.
 # See docs/BUILD.md and docs/RELEASING.md.
 
@@ -74,6 +76,21 @@ jobs:
           [ "$meta_name" = "${{ steps.version.outputs.name }}" ] || { echo "::error::game/Cargo.toml metadata version_name '$meta_name' != VERSION_NAME (${{ steps.version.outputs.name }})"; fail=1; }
           [ "$meta_code" = "${{ steps.version.outputs.code }}" ] || { echo "::error::game/Cargo.toml metadata version_code '$meta_code' != VERSION_CODE (${{ steps.version.outputs.code }})"; fail=1; }
           exit $fail
+
+      # ------------------------------------------------------------------
+      # Package-name single source of truth (persist.rs data_dir paths)
+      # ------------------------------------------------------------------
+      - name: Verify Android package name stays in sync (persist.rs const)
+        run: |
+          set -euo pipefail
+          PKG_TOML="$(sed -n 's/^package_name *= *"\([^"]*\)".*/\1/p' game/Cargo.toml | head -1)"
+          PKG_CONST="$(sed -n 's/^pub const ANDROID_PACKAGE_NAME: &str = "\([^"]*\)".*/\1/p' game/src/persist.rs | head -1)"
+          [ -n "$PKG_TOML" ] || { echo "::error::Could not read package_name from game/Cargo.toml"; exit 1; }
+          [ -n "$PKG_CONST" ] || { echo "::error::Could not read ANDROID_PACKAGE_NAME from game/src/persist.rs"; exit 1; }
+          [ "$PKG_TOML" = "$PKG_CONST" ] || { echo "::error::game/Cargo.toml package_name '$PKG_TOML' != persist.rs ANDROID_PACKAGE_NAME '$PKG_CONST' (on-device save path would break)"; exit 1; }
+          OCCURRENCES="$(grep -c 'io\.github\.albraa776\.loyaldefender' game/src/persist.rs || true)"
+          [ "$OCCURRENCES" -eq 1 ] || { echo "::error::Expected exactly 1 package-name literal in game/src/persist.rs (the ANDROID_PACKAGE_NAME const), found $OCCURRENCES"; exit 1; }
+          echo "Package name in sync: $PKG_CONST"
 
       # ------------------------------------------------------------------
       # Toolchain
@@ -305,12 +322,39 @@ jobs:
           if-no-files-found: error
 
   # ------------------------------------------------------------------
-  # Real Android 9 (API 28) emulator smoke test
+  # Real emulator smoke tests: lowest supported API (22, x86), the long-lived
+  # API 28 leg, and a modern API 34 (x86_64, google_apis) — all on ubuntu.
+  #
+  # Blocking semantics (pragmatic call): artifact upload happens INSIDE the
+  # `apk` job and does not depend on this job, so green artifacts always
+  # upload even if an emulator leg flakes. Publishing a GitHub Release (v*
+  # tags) DOES require every emulator leg to pass (fail-fast: false so all
+  # three always run to completion and one flaky API never masks another).
+  # If an emulator image ever proves chronically flaky upstream, the minimal
+  # change is `continue-on-error: true` on this job — artifacts still upload,
+  # but releases would then publish without that leg's green light, so only
+  # do it deliberately.
   # ------------------------------------------------------------------
-  smoke-test-android9:
-    name: Smoke-test APK on Android 9 (API 28)
+  smoke-test-android:
+    name: Smoke-test APK on Android ${{ matrix.api-level }} (${{ matrix.arch }})
     needs: apk
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Android 5.1 — the minSdk floor (DEX 035, extractNativeLibs path).
+          - api-level: 22
+            arch: x86
+            target: default
+          # Android 9 — the original smoke-test leg, kept.
+          - api-level: 28
+            arch: x86_64
+            target: default
+          # Android 14 — modern target SDK behavior (insets, back gesture).
+          - api-level: 34
+            arch: x86_64
+            target: google_apis
     steps:
       - uses: actions/checkout@v4
 
@@ -326,22 +370,23 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      - name: Boot Android 9 (API 28) emulator and run launch + gameplay smoke test
+      - name: Boot Android ${{ matrix.api-level }} emulator and run launch + gameplay smoke test
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 28
-          arch: x86_64
-          target: default
+          api-level: ${{ matrix.api-level }}
+          arch: ${{ matrix.arch }}
+          target: ${{ matrix.target }}
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           script: bash scripts/android_smoke_test.sh
 
   # ------------------------------------------------------------------
-  # GitHub Release (tag pushes only — gated on APK verification + smoke test)
+  # GitHub Release (tag pushes only — gated on APK verification + all
+  # emulator smoke tests)
   # ------------------------------------------------------------------
   publish:
     name: Publish GitHub Release
-    needs: [apk, smoke-test-android9]
+    needs: [apk, smoke-test-android]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

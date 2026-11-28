@@ -18,6 +18,38 @@ fn started(seed: i64) -> GameState {
     st
 }
 
+/// A started world with the wave-1 planes cleared and wave completion pinned
+/// (spawned > destroyed), so nothing new spawns while a test pokes at state.
+fn quiet(seed: i64) -> GameState {
+    let mut st = started(seed);
+    st.planes.clear();
+    st.wave.planes_spawned = 1;
+    st.wave.planes_destroyed = 0;
+    st
+}
+
+/// Park the gun on the terrain surface so it stops falling from the sky.
+fn park_gun(st: &mut GameState) {
+    let gun_x = st.gun.as_ref().unwrap().body.center().0 as usize;
+    let ground = st.terrain.heightmap[gun_x.min(479)].max(1);
+    let gun = st.gun.as_mut().unwrap();
+    gun.body.y = (ground - gun.body.h).max(0) as f32;
+    gun.jump_vy = 1.0;
+}
+
+/// Flatten terrain columns `[x0, x1)` into a solid plateau whose surface row
+/// is `top` (pixels and heightmap, like the physics tests' fixtures).
+fn flatten_columns(terrain: &mut Terrain, x0: i32, x1: i32, top: i32) {
+    for x in x0..x1 {
+        terrain.heightmap[x as usize] = top;
+        for y in 0..terrain.height {
+            terrain.pixels[(y * terrain.width + x) as usize] =
+                if y >= top { 0xff11_3311 } else { 0 };
+        }
+    }
+    terrain.recompute_highest();
+}
+
 // ---------------------------------------------------------------------------
 // §1 Scale system + difficulty ratios
 
@@ -415,7 +447,7 @@ fn section8_supply_plane_every_fourth_wave() {
 
 #[test]
 fn section8_pilot_capture_grants_life_and_respawn() {
-    let mut st = started(301);
+    let mut st = quiet(301);
     let mut evs = Vec::new();
     // Kill the gun twice so one life remains banked.
     for _ in 0..2 {
@@ -428,18 +460,41 @@ fn section8_pilot_capture_grants_life_and_respawn() {
         }
     }
     let lives_before = st.lives;
-    st.spawn_parachute_unit(UnitKind::Pilot, 240.0, 100.0, &mut evs);
-    // Drop the pilot onto the gun: capture on touch.
+    // The pilot descends by parachute well away from the gun and lands
+    // naturally: touching the gun mid-air or standing already captures
+    // (`bvu.b()` → `i()` runs while attached, `bvu.d()` → `i()` once landed).
+    st.spawn_parachute_unit(UnitKind::Pilot, 100.0, 40.0, &mut evs);
     let idx = st.units.len() - 1;
-    st.units[idx].parachute = None;
-    // Move pilot onto the gun.
-    if let Some(gun) = st.gun.as_ref() {
-        let (gx, gy) = gun.body.center();
-        st.units[idx].body.x = gx - st.units[idx].body.w as f32 / 2.0;
-        st.units[idx].body.y = gy - st.units[idx].body.h as f32 / 2.0;
+    let mut landed = false;
+    for _ in 0..600 {
+        st.tick(&[], &mut evs);
+        if st.units[idx].parachute.is_none() {
+            landed = true;
+            break;
+        }
     }
-    let mut evs = Vec::new();
-    st.unit_touch_checks(idx, &mut evs);
+    assert!(landed, "pilot's parachute detached on landing (bvu.e())");
+    assert!(
+        !st.units[idx].dying,
+        "attached riders never accumulate freefall"
+    );
+    assert!(
+        st.units[idx].freefall == 0.0,
+        "freefall counter stays 0 through the descent"
+    );
+    // The landed pilot stands on the surface (snap-up, `bwh.A()`), not buried.
+    let (fx, fy) = st.units[idx].body.contour_points()[0];
+    assert!(
+        !st.terrain.is_solid(fx as i32, fy as i32) && st.terrain.is_solid(fx as i32, fy as i32 + 1),
+        "pilot rests feet on the terrain surface"
+    );
+    // A landed unit participates in touch checks: walk the gun into it.
+    if let Some(gun) = st.gun.as_mut() {
+        let (ux, uy) = st.units[idx].body.center();
+        gun.body.x = ux - gun.body.w as f32 / 2.0;
+        gun.body.y = uy - gun.body.h as f32 / 2.0;
+    }
+    st.tick(&[], &mut evs);
     assert!(evs.iter().any(|e| matches!(e, Event::PilotCaptured { .. })));
     assert_eq!(st.lives, lives_before + 1, "+1 gun life (Game.h())");
     assert!(st.units[idx].dying, "pilot removed");
@@ -882,6 +937,13 @@ fn supply_plane_crosses_screen_and_drops_crate_when_shot() {
         st.wave.planes_resolved(),
         "departing supply plane must count as resolved"
     );
+    // Ground truth (`bxa.java`): the crate drops only when the plane is
+    // destroyed mid-air (`c_()` → `n()`); an undisturbed crossing drops
+    // nothing — the spec's "drops when crossing the middle" is wrong.
+    assert!(
+        st.crates.is_empty(),
+        "no crate without a mid-air kill (bxa.m()/a() are empty overrides)"
+    );
 }
 
 #[test]
@@ -901,5 +963,536 @@ fn multijump_boots_survive_landing() {
     assert!(
         gun.jumps_left > 1000,
         "landing must preserve unlimited jumps"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Audit regressions (P1/P2)
+
+/// P1-1: a dud carrier's own rocket must not kill it. `bvo.d()`
+/// (d/bvo.java:31-40) skips its shooter when scanning ground units
+/// (`bwtVarJ == this.b`), and the rocket spawns at the shooter's body center
+/// (`bxe.a()`). Also documents P2-12: firing has NO distance gate —
+/// `Game.b(bwh)` (Game.java:278-292) is nearest-gun-by-|Δx|, so the distant
+/// carrier still fires on its 1/200 roll.
+#[test]
+fn p1_paragunner_survives_own_rocket_and_grenade() {
+    let mut rockets = 0;
+    let mut grenades = 0;
+    for seed in 1..400u64 {
+        let mut st = quiet(seed as i64);
+        park_gun(&mut st);
+        let mut evs = Vec::new();
+        st.spawn_parachute_unit(UnitKind::DudCarrier, 80.0, 40.0, &mut evs);
+        let idx = st.units.len() - 1;
+        let mut fired_at = None;
+        let mut threw_grenade = false;
+        for t in 0..600 {
+            let (before_projectiles, before_grenades) = (
+                st.projectiles.len(),
+                st.effects
+                    .iter()
+                    .filter(|e| matches!(e, loyal_defender_core::entities::Effect::Grenade { .. }))
+                    .count(),
+            );
+            st.tick(&[], &mut evs);
+            if st.projectiles.len() > before_projectiles {
+                fired_at = Some(t);
+                break;
+            }
+            let now_grenades = st
+                .effects
+                .iter()
+                .filter(|e| matches!(e, loyal_defender_core::entities::Effect::Grenade { .. }))
+                .count();
+            if now_grenades > before_grenades {
+                threw_grenade = true;
+                fired_at = Some(t);
+                break;
+            }
+        }
+        let Some(t0) = fired_at else {
+            continue;
+        };
+        // Whichever attack it chose, the thrower must survive it: the rocket
+        // spares its shooter and the grenade has no touch-kill (`bvy`
+        // overrides `bvv.c()` with an empty body, d/bvy.java:12-14).
+        for _ in 0..10 {
+            st.tick(&[], &mut evs);
+        }
+        assert!(
+            !st.units[idx].dying,
+            "seed {seed}: paragunner killed by its own attack fired at t={t0}"
+        );
+        if threw_grenade {
+            grenades += 1;
+        } else {
+            rockets += 1;
+        }
+        if rockets > 0 && grenades > 0 {
+            break;
+        }
+    }
+    assert!(rockets > 0, "expected at least one paragun rocket fire");
+    assert!(grenades > 0, "expected at least one grenade throw");
+}
+
+/// P1-3(b): a landing gas carrier kills the gun on touch — the touch check
+/// runs for attached riders (`bvu.b()` → `i()` → `bwb.a(bwt)` → `bwtVar.g()`).
+#[test]
+fn p1_gas_carrier_landing_touch_kills_gun() {
+    let mut st = quiet(302);
+    // Flat landing pad so the descending pair cannot stall on an off-column
+    // terrain hump (the chute's contour samples its own left edge column).
+    flatten_columns(&mut st.terrain, 200, 280, 260);
+    park_gun(&mut st);
+    let mut evs = Vec::new();
+    // Drop the carrier right above the parked gun.
+    let (gx, _) = st.gun.as_ref().unwrap().body.center();
+    st.spawn_parachute_unit(UnitKind::GasCarrier, gx, 40.0, &mut evs);
+    let idx = st.units.len() - 1;
+    let mut killed = false;
+    for _ in 0..600 {
+        st.tick(&[], &mut evs);
+        if st.gun.as_ref().is_some_and(|g| g.dying) {
+            killed = true;
+            break;
+        }
+    }
+    assert!(killed, "gas-carrier touch must kill the gun");
+    assert!(
+        !st.units[idx].dying,
+        "the carrier survives (the gun dies, not the carrier)"
+    );
+}
+
+/// P1-4: `bwm.P()` (d/bwm.java:135-165) runs on every death/drown respawn via
+/// `bwm.h()`: 1/3 lose boots, else 1/2 lose armor, else one rocket — at most
+/// ONE loss, and `Event::UpgradeLost` fires exactly when something was lost.
+/// The quiet world keeps the world RNG untouched between kill and respawn, so
+/// each seed's outcome is fixed.
+#[test]
+fn p1_respawn_applies_upgrade_losses() {
+    use loyal_defender_core::UpgradeLoss;
+    let mut saw = std::collections::HashSet::new();
+    for seed in 1..600u64 {
+        let mut st = quiet(seed as i64);
+        let mut evs = Vec::new();
+        assert!(st.apply_crate(CrateKind::MultiJumpBoots, &mut evs));
+        assert!(st.apply_crate(CrateKind::ArmorPiercing, &mut evs));
+        assert!(st.apply_crate(CrateKind::ExtraRocket, &mut evs));
+        {
+            let gun = st.gun.as_ref().unwrap();
+            assert!(gun.has_unlimited_jumps() && gun.piercing && gun.ammo == 2);
+        }
+        if let Some(g) = st.gun.as_ref() {
+            let (gx, gy) = g.body.center();
+            st.radius_kill(gx, gy, 60.0, &mut evs);
+        }
+        for _ in 0..combat::DEATH_ANIM_FRAMES {
+            st.tick(&[], &mut evs);
+        }
+        let gun = st.gun.as_ref().expect("respawned (1 life was banked)");
+        let lost = if !gun.has_unlimited_jumps() {
+            Some(UpgradeLoss::Boots)
+        } else if !gun.piercing {
+            Some(UpgradeLoss::Armor)
+        } else if gun.ammo == 1 {
+            Some(UpgradeLoss::Rocket)
+        } else {
+            None
+        };
+        let had_event = evs.iter().any(|e| matches!(e, Event::UpgradeLost { .. }));
+        assert_eq!(had_event, lost.is_some(), "seed {seed}: UpgradeLost gating");
+        match lost {
+            Some(UpgradeLoss::Boots) => {
+                assert_eq!(gun.max_jumps, 2, "boots lost → back to 2 jumps");
+                assert_eq!(gun.jumps_left, 2, "jumps_left follows max_jumps");
+                assert!(gun.piercing && gun.ammo == 2, "at most one loss");
+            }
+            Some(UpgradeLoss::Armor) => {
+                assert!(!gun.piercing);
+                assert!(
+                    gun.has_unlimited_jumps() && gun.ammo == 2,
+                    "at most one loss"
+                );
+            }
+            Some(UpgradeLoss::Rocket) => {
+                assert_eq!(gun.ammo, 1);
+                assert!(
+                    gun.has_unlimited_jumps() && gun.piercing,
+                    "at most one loss"
+                );
+            }
+            Some(UpgradeLoss::None) | None => {
+                assert!(gun.has_unlimited_jumps() && gun.piercing && gun.ammo == 2);
+            }
+        }
+        saw.insert(lost);
+    }
+    assert!(saw.contains(&Some(UpgradeLoss::Boots)));
+    assert!(saw.contains(&Some(UpgradeLoss::Armor)));
+    assert!(saw.contains(&Some(UpgradeLoss::Rocket)));
+    // A gun with nothing losable (no boots, unarmored, single rocket) always
+    // respawns intact — `bwm.P()` loops without ever setting a loss text, so
+    // no UpgradeLost event fires.
+    for seed in 1..20u64 {
+        let mut st = quiet(seed as i64);
+        let mut evs = Vec::new();
+        if let Some(g) = st.gun.as_ref() {
+            let (gx, gy) = g.body.center();
+            st.radius_kill(gx, gy, 60.0, &mut evs);
+        }
+        for _ in 0..combat::DEATH_ANIM_FRAMES {
+            st.tick(&[], &mut evs);
+        }
+        let gun = st.gun.as_ref().expect("respawned (1 life was banked)");
+        assert_eq!(gun.ammo, 1);
+        assert!(!gun.piercing && !gun.has_unlimited_jumps());
+        assert!(
+            !evs.iter().any(|e| matches!(e, Event::UpgradeLost { .. })),
+            "no loss → no event (seed {seed})"
+        );
+    }
+}
+
+/// P1-5 + ground truth: the supply plane drops its crate ONLY when destroyed
+/// mid-air (`bxa.c_()` → `n()`, d/bxa.java:46-55), at its x clamped to stay
+/// on screen; there is NO mid-crossing drop (`bxa.m()`/`a()` are empty) and a
+/// second hit cannot drop another crate.
+#[test]
+fn p1_supply_plane_crate_drops_only_when_destroyed_midair() {
+    let mut st = quiet(913);
+    let mut evs = Vec::new();
+    let (gx, gy) = st.gun.as_ref().unwrap().body.center();
+    let spawn = loyal_defender_core::waves::PlaneSpawn {
+        kind: PlaneKind::Supply,
+        x: (gx as i32) - 56,
+        y: (gy as i32) - 80,
+        stars: Default::default(),
+        supply: true,
+    };
+    st.spawn_plane(&spawn, &mut evs);
+    st.tick(
+        &[Input::TapFire {
+            x: gx,
+            y: gy - 80.0,
+        }],
+        &mut evs,
+    );
+    for _ in 0..40 {
+        st.tick(&[], &mut evs);
+        if st.planes.is_empty() {
+            break;
+        }
+    }
+    let drops = evs
+        .iter()
+        .filter(|e| matches!(e, Event::CrateDropped { .. }))
+        .count();
+    assert_eq!(
+        drops, 1,
+        "exactly one crate from the destroyed supply plane"
+    );
+    // `bxa.n()` clamp: crate half-width … screen width − half − 1.
+    let half = (17.0 * st.scale) / 2.0;
+    let cx = st.crates[0].body.center().0;
+    assert!(cx >= half && cx <= st.width as f32 - half - 1.0);
+    assert!(
+        !st.planes.iter().any(|p| p.kind == PlaneKind::Supply),
+        "the supply plane is gone after the fireball"
+    );
+    // Shooting again (nothing left to hit) must not produce a second crate.
+    st.tick(
+        &[Input::TapFire {
+            x: gx,
+            y: gy - 80.0,
+        }],
+        &mut evs,
+    );
+    for _ in 0..40 {
+        st.tick(&[], &mut evs);
+    }
+    let drops = evs
+        .iter()
+        .filter(|e| matches!(e, Event::CrateDropped { .. }))
+        .count();
+    assert_eq!(drops, 1, "no second crate");
+}
+
+/// P2-6 ground truth: `bwx.a()` (d/bwx.java:9-22) rejects an ArmorPiercing
+/// crate outright when the gun is already armored — it does NOT act as an
+/// Extra Rocket (the spec §8.5.3 claim is wrong).
+#[test]
+fn p2_armor_piercing_while_armored_is_plainly_rejected() {
+    let mut st = quiet(502);
+    let mut evs = Vec::new();
+    assert!(st.apply_crate(CrateKind::ArmorPiercing, &mut evs));
+    st.gun.as_mut().unwrap().ammo = 1;
+    assert!(!st.apply_crate(CrateKind::ArmorPiercing, &mut evs));
+    let gun = st.gun.as_ref().unwrap();
+    assert!(gun.piercing);
+    assert_eq!(gun.ammo, 1, "no Extra-Rocket fallthrough (bwx.java)");
+}
+
+/// P2-7 ground truth: `Game.g()` (Game.java:393-403) → `bvk.a()` = on fire +
+/// `c()` catch fire — EMP planes spin-crash, they do not instantly explode,
+/// and fired planes never eject pilots (`bvk.c()` line 99: `|| this.f`).
+#[test]
+fn p2_emp_planes_catch_fire_and_crash() {
+    let mut st = quiet(503);
+    let mut evs = Vec::new();
+    let spawn = loyal_defender_core::waves::PlaneSpawn {
+        kind: PlaneKind::Bomber,
+        x: 200,
+        y: 100,
+        stars: Default::default(),
+        supply: false,
+    };
+    st.spawn_plane(&spawn, &mut evs);
+    assert!(st.apply_crate(CrateKind::Emp, &mut evs));
+    let idx = st.planes.len() - 1;
+    assert!(st.planes[idx].crashing && st.planes[idx].on_fire);
+    assert!(
+        st.planes[idx].crash_spin != f32::NEG_INFINITY,
+        "the plane is crashing, not instantly removed"
+    );
+    assert!(
+        !evs.iter().any(|e| matches!(e, Event::PilotEjected { .. })),
+        "EMP-fired planes never eject"
+    );
+    // The crash resolves into a destruction event later on.
+    for _ in 0..400 {
+        st.tick(&[], &mut evs);
+        if st.planes.is_empty() {
+            break;
+        }
+    }
+    assert!(st.planes.is_empty(), "the EMP'd plane eventually resolves");
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e, Event::PlaneDestroyed { .. })));
+}
+
+/// P2-8 ground truth: a bomb touching a ground unit mid-air kills it and
+/// explodes, and the crater IS dug — `bvm.a(boolean)` runs the terrain carve
+/// in BOTH branches (d/bvm.java:120-131), so the spec's "explodes without
+/// crater" is wrong and the flag is only a particle-palette selector.
+#[test]
+fn p2_midair_bomb_unit_touch_kills_and_digs_crater() {
+    let mut st = quiet(403);
+    let mut evs = Vec::new();
+    st.spawn_parachute_unit(UnitKind::DudCarrier, 100.0, 120.0, &mut evs);
+    let idx = st.units.len() - 1;
+    st.spawn_bomb(BombKind::Regular, 100.0, 120.0, 1.0);
+    let bidx = st.bombs.len() - 1;
+    st.bombs[bidx].dud = false; // pin the 1/80 dud roll off
+    st.tick(&[], &mut evs);
+    assert!(st.units[idx].dying, "mid-air bomb touch kills the unit");
+    assert!(st.bombs.is_empty(), "the bomb detonated");
+    let (bx, by) = (104, 128); // bomb center (top-left 100,120 + half size)
+    assert!(
+        st.terrain.is_air(bx, by),
+        "crater dug even on the unit-touch path (bvm.a both branches)"
+    );
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        Event::Explosion {
+            kind: loyal_defender_core::state::ExplosionKind::Bomb,
+            ..
+        }
+    )));
+}
+
+/// P2-9 ground truth: the dud fuse starts when ANY ground unit (gun included,
+/// `Game.j` scans the whole `bwt` list) touches it — mid-air or landed — and
+/// touching never detonates early (`bvm.c()` has no kill). The fuse runs 3 s
+/// (75 ticks: `bvm.e()` explodes when `2 - elapsed_s` reaches −1).
+#[test]
+fn p2_dud_fuse_starts_on_any_unit_touch_and_expires_after_3s() {
+    let mut st = quiet(404);
+    park_gun(&mut st);
+    let mut evs = Vec::new();
+    let (gx, gy) = st.gun.as_ref().unwrap().body.center();
+    st.spawn_bomb(BombKind::Regular, gx - 4.0, gy - 8.0, 1.0);
+    let bidx = st.bombs.len() - 1;
+    st.bombs[bidx].dud = true;
+    st.bombs[bidx].fuse_started = false;
+    st.tick(&[], &mut evs);
+    assert!(st.bombs[bidx].fuse_started, "gun touch arms the dud fuse");
+    assert!(
+        !st.gun.as_ref().unwrap().dying,
+        "touching a dud is harmless"
+    );
+    // Tick events: 2 at fuse start, then 1 and 0 as the countdown passes.
+    let seconds: Vec<i32> = evs
+        .iter()
+        .filter_map(|e| match e {
+            Event::DudBombTick { seconds_left, .. } => Some(*seconds_left),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seconds, vec![2]);
+    for _ in 0..49 {
+        st.tick(&[], &mut evs);
+    }
+    let seconds: Vec<i32> = evs
+        .iter()
+        .filter_map(|e| match e {
+            Event::DudBombTick { seconds_left, .. } => Some(*seconds_left),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seconds, vec![2, 1], "second tick at 1 s elapsed");
+    for _ in 0..25 {
+        st.tick(&[], &mut evs);
+    }
+    let seconds: Vec<i32> = evs
+        .iter()
+        .filter_map(|e| match e {
+            Event::DudBombTick { seconds_left, .. } => Some(*seconds_left),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seconds, vec![2, 1, 0], "third tick at 2 s elapsed");
+    // Explosion one tick into the displayed 0 (3 s after the touch).
+    for _ in 0..2 {
+        st.tick(&[], &mut evs);
+    }
+    assert!(st.bombs.is_empty(), "dud exploded after its 3 s fuse");
+    let (bx, by) = (gx as i32, gy as i32);
+    assert!(
+        st.terrain.is_air(bx, by),
+        "dud explosion digs the crater (bvm.a both branches)"
+    );
+}
+
+/// P2-10 ground truth: `bwf.a()` (d/bwf.java:30-40) — `bvh.a(1) == 0` is
+/// `nextInt(1)`, always true, so a shot-down nuke ALWAYS disarms (the spec's
+/// 50% is wrong). `bwf.d()` then trades the warhead for a crate on gun touch.
+#[test]
+fn p2_nuke_air_burst_always_disarms_and_trades_warhead() {
+    let mut st = quiet(405);
+    park_gun(&mut st);
+    let mut evs = Vec::new();
+    let (gx, gy) = st.gun.as_ref().unwrap().body.center();
+    st.spawn_bomb(BombKind::Nuke, gx - 12.0, gy - 80.0, 0.8);
+    st.tick(
+        &[Input::TapFire {
+            x: gx,
+            y: gy - 80.0,
+        }],
+        &mut evs,
+    );
+    for _ in 0..40 {
+        st.tick(&[], &mut evs);
+        if st.bombs.first().is_none_or(|b| b.disarmed) {
+            break;
+        }
+    }
+    assert!(st.bombs[0].disarmed, "air burst disarms the nuke");
+    assert!(
+        evs.iter().any(|e| matches!(e, Event::NukeDisarmed { .. })),
+        "Disarmed! Get the warhead!"
+    );
+    assert!(st.fallout.is_empty(), "air burst spawns no fallout");
+    // Gun touch → warhead traded: crate 250 px above, nuke removed.
+    let (nx, ny) = st.bombs[0].body.center();
+    if let Some(gun) = st.gun.as_mut() {
+        gun.body.x = nx - gun.body.w as f32 / 2.0;
+        gun.body.y = ny - gun.body.h as f32 / 2.0;
+    }
+    st.tick(&[], &mut evs);
+    assert!(st.bombs.is_empty(), "traded nuke removed");
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e, Event::NukeWarheadTraded { .. })));
+    assert_eq!(
+        evs.iter()
+            .filter(|e| matches!(e, Event::CrateDropped { .. }))
+            .count(),
+        1
+    );
+}
+
+/// P2-10 follow-up ground truth: a disarmed nuke keeps falling (`bvm.c()`),
+/// rests on the ground and waits FOREVER for the gun — there is no timed
+/// vanish; only a below-screen exit removes it untouched.
+#[test]
+fn p2_disarmed_nuke_falls_and_waits_for_gun() {
+    let mut st = quiet(406);
+    park_gun(&mut st);
+    let mut evs = Vec::new();
+    st.spawn_bomb(BombKind::Nuke, 100.0, 100.0, 0.8);
+    let bidx = st.bombs.len() - 1;
+    st.bombs[bidx].disarmed = true;
+    st.bombs[bidx].dud = true;
+    for _ in 0..200 {
+        st.tick(&[], &mut evs);
+    }
+    assert!(
+        !st.bombs.is_empty(),
+        "disarmed nuke waits for the gun (no 100-tick vanish)"
+    );
+    let (nx, ny) = st.bombs[0].body.center();
+    assert!(
+        ny >= st.terrain.heightmap[100] as f32 - 40.0,
+        "the disarmed nuke fell down to the terrain"
+    );
+    if let Some(gun) = st.gun.as_mut() {
+        gun.body.x = nx - gun.body.w as f32 / 2.0;
+        gun.body.y = ny - gun.body.h as f32 / 2.0;
+    }
+    st.tick(&[], &mut evs);
+    assert!(st.bombs.is_empty());
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e, Event::NukeWarheadTraded { .. })));
+}
+
+/// P2-13: below-screen bomb exits are removed the same tick (`bvm.d()`
+/// case 1) — no dud-flag re-routing, no fuse countdown, no dud rendering
+/// marker lingering for ~100 ticks. Over land bombs explode on terrain
+/// contact first, so the shafts are carved down into the water columns.
+#[test]
+fn p2_below_screen_bomb_exits_are_removed_immediately() {
+    let mut st = quiet(407);
+    let mut evs = Vec::new();
+    st.terrain.dig(240, 280, 60, DigOp::Carve, false);
+    st.terrain.dig(100, 280, 60, DigOp::Carve, false);
+    st.spawn_bomb(BombKind::Regular, 236.0, 270.0, 1.0);
+    st.spawn_bomb(BombKind::Nuke, 96.0, 270.0, 0.8);
+    // `bwh.f` marks the body out of bounds when its TOP row passes the screen
+    // bottom; the slower nuke needs ~22 ticks from y=270 to clear it.
+    for _ in 0..24 {
+        st.tick(&[], &mut evs);
+    }
+    assert!(
+        st.bombs.is_empty(),
+        "bombs leaving below the screen vanish at once"
+    );
+    assert!(
+        !evs.iter().any(|e| matches!(e, Event::DudBombTick { .. })),
+        "no fuse was started by a below-screen exit"
+    );
+}
+
+/// P2-11 ground truth: floating text rises `ratio·10·scale` px/frame —
+/// `bwa.a` stores `v = e()·10` and `d()` applies the aggressive vertical step
+/// `a(this.c, true)` with `c = −1` (d/bwa.java:22, 29-30) — the decompiled
+/// behavior, not the spec's flat "1 px/frame".
+#[test]
+fn p2_floating_text_rises_ratio_times_ten_per_frame() {
+    let mut st = quiet(910);
+    let mut evs = Vec::new();
+    st.one_time_text(TXT_PILOT, 50.0, 200.0, 12, &mut evs);
+    let y0 = st.texts.last().unwrap().y;
+    st.tick(&[], &mut evs);
+    let y1 = st.texts.last().unwrap().y;
+    let expected = st.difficulty.speed_ratio() * 10.0 * st.scale;
+    assert!(
+        (y0 - y1 - expected).abs() < 1e-4,
+        "rise {}/tick, expected {expected}",
+        y0 - y1
     );
 }

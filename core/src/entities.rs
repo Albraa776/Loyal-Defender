@@ -173,11 +173,12 @@ pub enum BombKind {
 pub struct Bomb {
     pub body: Body,
     pub kind: BombKind,
-    /// `bvm.b` — dud: lands and starts a 2 s fuse instead of exploding.
+    /// `bvm.b` — dud: touched by a ground unit it starts a 3 s fuse instead of
+    /// exploding on impact (`bvm.c()`).
     pub dud: bool,
     /// Ticking fuse active (`bvm.c`).
     pub fuse_started: bool,
-    /// Ticks left on the fuse (50 = 2 s at 25 Hz; original used wall-clock).
+    /// Ticks left on the fuse (75 = 3 s at 25 Hz; original used wall-clock).
     pub fuse_ticks: i32,
     /// Spin (`bvm.b(0.1f)` per frame).
     pub spin: f32,
@@ -185,6 +186,9 @@ pub struct Bomb {
     pub speed: f32,
     /// Nuke disarmed waiting for pickup (`bwf.f666d`).
     pub disarmed: bool,
+    /// Removal marker for below-screen exits (`bvm.d()`/`bvm.c()` case 1 →
+    /// `b(true)`): the bomb leaves the simulation at once with no dud fuse.
+    pub removed: bool,
 }
 
 /// Parachuting ground units (`bvu` + subclasses).
@@ -208,9 +212,9 @@ pub struct Unit {
     pub poisoned: bool,
     /// Attached parachute (`bwj`).
     pub parachute: Option<Parachute>,
-    /// Horizontal drift (`bvu.b`), re-rolled every 150 frames.
+    /// Horizontal drift (`bvu.b`), re-rolled 1/150 per frame while freefalling
+    /// or standing (`bvu.a()`, called from `bvu.d()` only).
     pub drift: f32,
-    pub drift_timer: i32,
     /// Freefall frames (`bvu.f660d`); > 9.5 on landing = death.
     pub freefall: f32,
     /// Death animation frames (`bwt.m` 100 blink, 30 anim, 60 drown).
@@ -336,6 +340,18 @@ pub enum ProjectileKind {
     ChopperBullet,
 }
 
+/// Who fired a projectile. Plane-fired chopper rockets/bullets carry no unit
+/// owner (`bvp.m()`/`bws.m()` pass none — they kill every ground unit); only
+/// the paragun's rocket records its `bwk` shooter (`bxe.a()`), which
+/// `bvo.d()` skips when scanning ground units (`bwtVarJ == this.b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectileShooter {
+    /// Fired by the plane at this index — no unit is ever spared.
+    Plane(usize),
+    /// Fired by the parachuting unit at this index — `bvo.d()` spares it.
+    Unit(usize),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Projectile {
     pub body: Body,
@@ -345,8 +361,9 @@ pub struct Projectile {
     pub vy: f32,
     /// Explosion radius in pixels.
     pub radius: i32,
-    /// Shooter id for ChopperBullet (spares the shooter).
-    pub shooter: Option<usize>,
+    /// Shooter identity (`bvo.b`): [`ProjectileShooter::Unit`] owners are
+    /// spared by their own projectiles.
+    pub shooter: Option<ProjectileShooter>,
 }
 
 /// Uranium fallout / rising cloud (`bwg`): timeline phases on a 180-frame life.
