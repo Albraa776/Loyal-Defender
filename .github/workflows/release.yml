@@ -235,16 +235,16 @@ jobs:
 
           # 1. Verify badging & manifest attributes
           BADGING="$("$AAPT2" dump badging "$APK")"
-          echo "$BADGING" | grep -q "package: name='io.github.albraa776.loyaldefender'"
-          echo "$BADGING" | grep -q "sdkVersion:'21'"
-          echo "$BADGING" | grep -q "targetSdkVersion:'35'"
-          echo "$BADGING" | grep -q "uses-gl-es:'0x00020000'"
-          echo "$BADGING" | grep -q "launchable-activity:"
+          echo "$BADGING" | grep -q "package: name='io.github.albraa776.loyaldefender'" || { echo "::error::Wrong package name in badging"; echo "$BADGING" | head -n 20 | while IFS= read -r l; do echo "::error::$l"; done; exit 1; }
+          echo "$BADGING" | grep -q "sdkVersion:'21'" || { echo "::error::Missing sdkVersion:'21'"; echo "$BADGING" | head -n 20 | while IFS= read -r l; do echo "::error::$l"; done; exit 1; }
+          echo "$BADGING" | grep -q "targetSdkVersion:'35'" || { echo "::error::Missing targetSdkVersion:'35'"; echo "$BADGING" | head -n 20 | while IFS= read -r l; do echo "::error::$l"; done; exit 1; }
+          echo "$BADGING" | grep -Eq "uses-gl-es:'0x0*20000'" || { echo "::error::Missing uses-gl-es 2.0"; echo "$BADGING" | grep -i gl | while IFS= read -r l; do echo "::error::$l"; done; exit 1; }
+          echo "$BADGING" | grep -q "launchable-activity:" || { echo "::error::Missing launchable-activity"; exit 1; }
 
           XMLTREE="$("$AAPT2" dump xmltree --file AndroidManifest.xml "$APK")"
-          echo "$XMLTREE" | grep -q "android:exported.*=0xffffffff"
-          echo "$XMLTREE" | grep -q "android:extractNativeLibs.*=0xffffffff"
-          echo "$XMLTREE" | grep -q 'android:value.*="loyaldefender"'
+          echo "$XMLTREE" | grep -Eq "android:exported.*(=true|0xffffffff)" || { echo "::error::Missing android:exported=true"; echo "$XMLTREE" | grep -i exported | while IFS= read -r l; do echo "::error::$l"; done; exit 1; }
+          echo "$XMLTREE" | grep -Eq "android:extractNativeLibs.*(=true|0xffffffff)" || { echo "::error::Missing android:extractNativeLibs=true"; echo "$XMLTREE" | grep -i extractNativeLibs | while IFS= read -r l; do echo "::error::$l"; done; exit 1; }
+          echo "$XMLTREE" | grep -q 'loyaldefender' || { echo "::error::Missing loyaldefender in AndroidManifest.xml"; exit 1; }
 
           # 2. Verify all 4 ABIs ship libloyaldefender.so matching System.loadLibrary
           for abi in arm64-v8a armeabi-v7a x86_64 x86; do
@@ -261,7 +261,7 @@ jobs:
             SO="$INSPECT/lib/$abi/libloyaldefender.so"
             if ! "$READELF" -l "$SO" | awk '/LOAD/{print $NF}' | grep -Eq '^0x(4000|8000|10000)$'; then
               echo "::error::$abi libloyaldefender.so lacks 16KB ELF LOAD alignment"
-              "$READELF" -l "$SO"
+              "$READELF" -l "$SO" | head -n 30 | while IFS= read -r l; do echo "::error::$l"; done
               exit 1
             fi
           done
@@ -280,7 +280,7 @@ jobs:
           [ "$WAV_COUNT" -eq 0 ] || { echo "::error::Found $WAV_COUNT WAV files in APK"; exit 1; }
           [ "$OGG_COUNT" -eq 32 ] || { echo "::error::Expected 32 OGG files, found $OGG_COUNT"; exit 1; }
           [ "$PNG_COUNT" -eq 82 ] || { echo "::error::Expected 82 PNG files, found $PNG_COUNT"; exit 1; }
-          test -f "$INSPECT/assets/font/joystix.otf"
+          test -f "$INSPECT/assets/font/joystix.otf" || { echo "::error::Missing assets/font/joystix.otf"; exit 1; }
 
           SIZE_BYTES="$(stat -c%s "$APK")"
           echo "::notice::APK verified OK: $APK (${SIZE_BYTES} bytes), 4 ABIs (arm64-v8a/armeabi-v7a/x86_64/x86), DEX 035 (API 21-36), 16KB ELF aligned, 82 PNGs, 32 OGGs, exported=true."

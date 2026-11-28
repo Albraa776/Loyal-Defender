@@ -197,7 +197,12 @@ impl App {
                 let seed = now_seed();
                 self.state = GameState::new(w, h, self.state.difficulty, seed);
                 self.terrain = TerrainRenderer::new(&self.state.terrain, &self.assets);
-                self.fx = Fx::new(w as f32, h as f32, seed as u64, self.save.settings.particles);
+                self.fx = Fx::new(
+                    w as f32,
+                    h as f32,
+                    seed as u64,
+                    self.save.settings.particles,
+                );
                 self.prev = Snapshot::of(&self.state);
             }
         }
