@@ -238,7 +238,7 @@ jobs:
           echo "$BADGING" | grep -q "package: name='io.github.albraa776.loyaldefender'" || { echo "::error::Wrong package name in badging"; exit 1; }
           echo "$BADGING" | grep -Eq "(minSdkVersion|sdkVersion):'21'" || { echo "::error::Missing minSdkVersion 21"; exit 1; }
           echo "$BADGING" | grep -q "targetSdkVersion:'35'" || { echo "::error::Missing targetSdkVersion 35"; exit 1; }
-          echo "$BADGING" | grep -Eq "uses-gl-es:'0x0*20000'" || { echo "::error::Missing uses-gl-es 2.0 (got: $(echo "$BADGING" | grep -i gl | tr '\n' ' '))"; exit 1; }
+          echo "$BADGING" | grep -Eq "uses-gl-es: *'0x0*20000'" || { echo "::error::Missing uses-gl-es 2.0 (got: $(echo "$BADGING" | grep -i gl | tr '\n' ' '))"; exit 1; }
           echo "$BADGING" | grep -q "launchable-activity:" || { echo "::error::Missing launchable-activity"; exit 1; }
 
           XMLTREE="$("$AAPT2" dump xmltree --file AndroidManifest.xml "$APK")"

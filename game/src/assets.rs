@@ -207,14 +207,15 @@ fn draw_loading_frame(font: Option<&Font>, progress: f32, label: &str) {
         Color::new(0.0, 0.0, 0.0, 0.55),
     );
     draw_rectangle(bx, by, bar_w, bar_h, Color::new(0.18, 0.22, 0.30, 1.0));
-    draw_rectangle(
-        bx,
-        by,
-        bar_w * progress.clamp(0.0, 1.0),
-        bar_h,
-        theme::GOLD,
+    draw_rectangle(bx, by, bar_w * progress.clamp(0.0, 1.0), bar_h, theme::GOLD);
+    draw_rectangle_lines(
+        bx - 2.0,
+        by - 2.0,
+        bar_w + 4.0,
+        bar_h + 4.0,
+        1.5,
+        theme::PANEL_EDGE,
     );
-    draw_rectangle_lines(bx - 2.0, by - 2.0, bar_w + 4.0, bar_h + 4.0, 1.5, theme::PANEL_EDGE);
 
     let sub_sz = (12.0 * u) as u16;
     let sdims = measure_text(label, font, sub_sz, 1.0);
@@ -359,8 +360,7 @@ mod tests {
         let art_dir = assets_root().join("art");
         for name in ART.iter().chain(TERRAIN_IMAGES.iter()) {
             let path = art_dir.join(name);
-            let bytes =
-                std::fs::read(&path).unwrap_or_else(|e| panic!("missing art {name}: {e}"));
+            let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("missing art {name}: {e}"));
             assert!(
                 bytes.len() >= 24 && &bytes[..8] == b"\x89PNG\r\n\x1a\n",
                 "art/{name} is not a valid PNG (macroquad does not enable JPEG decoding)"

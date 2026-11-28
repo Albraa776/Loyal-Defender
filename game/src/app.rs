@@ -670,7 +670,11 @@ impl App {
         );
 
         // Decorative gun standing on the live menu terrain (mapped through WorldView).
-        let (_, view) = world_view(self.state.width as f32, self.state.height as f32, Vec2::ZERO);
+        let (_, view) = world_view(
+            self.state.width as f32,
+            self.state.height as f32,
+            Vec2::ZERO,
+        );
         let scale = self.state.scale;
         let gx = self.state.width as f32 / 2.0;
         let gy = self
