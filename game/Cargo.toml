@@ -48,6 +48,7 @@ opengles_version_minor = 2
 [package.metadata.android.activity_attributes]
 # Landscape is a hard requirement:
 "android:screenOrientation" = "landscape"
-# Without configChanges the activity restarts on rotation/resizes and the
-# game state would be lost:
-"android:configChanges" = "orientation|keyboardHidden|screenSize|screenLayout"
+# NOTE: cargo-quad-apk always emits android:configChanges =
+# "orientation|keyboardHidden|screenSize" on the activity itself, so declaring
+# it here as well is a duplicate-attribute aapt2 error. Rotation/resize restart
+# protection therefore comes from the packager's built-in attribute.
