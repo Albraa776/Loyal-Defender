@@ -1,7 +1,12 @@
 name: Release (APK + source ZIP)
 
-# Builds the signed universal Android APK (arm64-v8a + armeabi-v7a + x86_64)
+# Builds the signed universal Android APK (arm64-v8a + armeabi-v7a + x86_64 + x86)
 # and a source ZIP on every push to main, manual dispatch, and v* tags.
+# Verifies APK integrity (manifest, DEX 035 for API 21+, 16 KB ELF alignment,
+# matching native library names, audio/art assets) and boots it on an emulator
+# matrix — Android 5.1 (API 22 x86), Android 9 (API 28 x86_64) and Android 14
+# (API 34 x86_64, google_apis) — driving the real UI and asserting zero fatal
+# errors (scripts/android_smoke_test.sh).
 # Tag pushes additionally publish a GitHub Release with both files attached.
 # See docs/BUILD.md and docs/RELEASING.md.
 
@@ -19,11 +24,17 @@ env:
   # Pinned commit of not-fl3/cargo-quad-apk (master, 2026-07-28,
   # "add MainActivity.java hooks for ResizingLayout"). Bump deliberately.
   CARGO_QUAD_APK_COMMIT: d411c8fe1c08339e46d7dc6b40ac04ea5e3a01b6
+  # Android 15/16 16 KB page-size compatibility for 64-bit native libraries
+  # (cargo-quad-apk invokes LLVM ld directly via -Clinker-flavor=ld, so use raw -z):
+  CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-z -C link-arg=max-page-size=16384"
+  CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-z -C link-arg=max-page-size=16384"
 
 jobs:
   apk:
-    name: Build, sign, publish APK
+    name: Build, verify & sign APK
     runs-on: ubuntu-latest
+    outputs:
+      version_name: ${{ steps.version.outputs.name }}
     steps:
       - uses: actions/checkout@v4
 
@@ -67,6 +78,21 @@ jobs:
           exit $fail
 
       # ------------------------------------------------------------------
+      # Package-name single source of truth (persist.rs data_dir paths)
+      # ------------------------------------------------------------------
+      - name: Verify Android package name stays in sync (persist.rs const)
+        run: |
+          set -euo pipefail
+          PKG_TOML="$(sed -n 's/^package_name *= *"\([^"]*\)".*/\1/p' game/Cargo.toml | head -1)"
+          PKG_CONST="$(sed -n 's/^pub const ANDROID_PACKAGE_NAME: &str = "\([^"]*\)".*/\1/p' game/src/persist.rs | head -1)"
+          [ -n "$PKG_TOML" ] || { echo "::error::Could not read package_name from game/Cargo.toml"; exit 1; }
+          [ -n "$PKG_CONST" ] || { echo "::error::Could not read ANDROID_PACKAGE_NAME from game/src/persist.rs"; exit 1; }
+          [ "$PKG_TOML" = "$PKG_CONST" ] || { echo "::error::game/Cargo.toml package_name '$PKG_TOML' != persist.rs ANDROID_PACKAGE_NAME '$PKG_CONST' (on-device save path would break)"; exit 1; }
+          OCCURRENCES="$(grep -c 'io\.github\.albraa776\.loyaldefender' game/src/persist.rs || true)"
+          [ "$OCCURRENCES" -eq 1 ] || { echo "::error::Expected exactly 1 package-name literal in game/src/persist.rs (the ANDROID_PACKAGE_NAME const), found $OCCURRENCES"; exit 1; }
+          echo "Package name in sync: $PKG_CONST"
+
+      # ------------------------------------------------------------------
       # Toolchain
       # ------------------------------------------------------------------
       - name: Set up JDK 21
@@ -75,10 +101,10 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Install Rust stable with Android targets
+      - name: Install Rust stable with all 4 Android targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android, i686-linux-android
 
       - name: Cache cargo build state
         uses: Swatinem/rust-cache@v2
@@ -103,8 +129,6 @@ jobs:
       - name: Export Android packaging environment
         run: |
           ANDROID_SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          # Pick the newest NDK actually installed on the runner (the hardcoded
-          # version drifts as GitHub bumps ubuntu-latest).
           NDK_DIR="$(ls -d "$ANDROID_SDK"/ndk/* 2>/dev/null | sort -V | tail -1 || true)"
           [ -n "$NDK_DIR" ] || NDK_DIR="$ANDROID_SDK/ndk/27.3.13750724"
           test -d "$NDK_DIR" || { echo "::error::No NDK found under $ANDROID_SDK/ndk"; exit 1; }
@@ -117,43 +141,81 @@ jobs:
           echo "NDK=$NDK_DIR"
 
       # ------------------------------------------------------------------
+      # System tools (ALSA headers for desktop check + ffmpeg/ImageMagick)
+      # ------------------------------------------------------------------
+      - name: Install system tools (ALSA + ffmpeg + ImageMagick)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config ffmpeg imagemagick
+          command -v ffmpeg >/dev/null
+          command -v magick >/dev/null || command -v convert >/dev/null
+
+      # ------------------------------------------------------------------
       # Compile sanity (fail fast before packaging)
       # ------------------------------------------------------------------
       - name: cargo check --workspace
-        run: cargo check --workspace
+        run: |
+          if ! OUT="$(CARGO_TERM_COLOR=never cargo check --workspace 2>&1)"; then
+            echo "$OUT"
+            echo "$OUT" | grep -E "^(error|warning|  --> | [0-9]+ \|)" | head -n 60 | while IFS= read -r l; do echo "::error::$l"; done
+            exit 1
+          fi
 
       # ------------------------------------------------------------------
       # Asset staging: WAV -> OGG + icon mipmaps (see scripts/prepare_assets.sh)
       # ------------------------------------------------------------------
-      - name: Install asset tools (ffmpeg + ImageMagick)
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y --no-install-recommends ffmpeg imagemagick
-          command -v ffmpeg >/dev/null
-          command -v magick >/dev/null || command -v convert >/dev/null
-
       - name: Prepare assets (audio + icons)
         run: |
           chmod +x scripts/prepare_assets.sh
           ./scripts/prepare_assets.sh
 
       # ------------------------------------------------------------------
-      # Package: universal APK, all 3 ABIs, unsigned+zipaligned (--nosign)
+      # Package: universal APK, all 4 ABIs, unsigned (--nosign)
       # ------------------------------------------------------------------
       - name: Build universal APK
         run: |
-          cargo quad-apk build --package loyal-defender --release --nosign
+          if ! OUT="$(CARGO_TERM_COLOR=never cargo quad-apk build --package loyaldefender --release --nosign 2>&1)"; then
+            echo "$OUT"
+            echo "$OUT" | tail -n 60 | while IFS= read -r l; do echo "::error::$l"; done
+            exit 1
+          fi
           ls -la target/android-artifacts/release/apk/
 
       # ------------------------------------------------------------------
-      # Sign with the committed public release keystore
+      # Re-dex for API 21 compatibility (DEX 035), re-align, and sign
       # ------------------------------------------------------------------
-      - name: Sign APK with apksigner
+      - name: Re-dex (min-api 21), zipalign & sign APK
         run: |
+          set -euo pipefail
           VERSION="${{ steps.version.outputs.name }}"
-          UNSIGNED_APK="target/android-artifacts/release/apk/loyal-defender.apk"
-          [ -f "$UNSIGNED_APK" ] || UNSIGNED_APK="$(find target/android-artifacts -name '*.apk' | head -1)"
-          [ -f "$UNSIGNED_APK" ] || { echo "::error::No APK produced by cargo quad-apk"; exit 1; }
+          RAW_APK="target/android-artifacts/release/apk/loyaldefender.apk"
+          [ -f "$RAW_APK" ] || { echo "::error::Expected APK $RAW_APK not produced"; exit 1; }
+
+          BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          D8="$BUILD_TOOLS/d8"
+          ZIPALIGN="$BUILD_TOOLS/zipalign"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+          echo "Using build-tools from $BUILD_TOOLS"
+
+          # cargo-quad-apk hardcodes `d8 --min-api 26` (DEX 038), which fails on
+          # Android 5.0-7.1 (API 21-25). Re-dex compiled classes with --min-api 21
+          # so classes.dex is DEX 035 (compatible with Android 5 through Android 16).
+          OBJ_DIR="$(find target/android-artifacts/release -path '*/build/obj' -type d | head -1)"
+          [ -n "$OBJ_DIR" ] || { echo "::error::Could not find compiled Java classes directory"; exit 1; }
+          DEX_TMP="$(mktemp -d)"
+          WORK_APK="$DEX_TMP/work.apk"
+          ALIGNED_APK="$DEX_TMP/aligned.apk"
+          cp "$RAW_APK" "$WORK_APK"
+
+          CLASS_FILES=()
+          while IFS= read -r -d '' f; do
+            CLASS_FILES+=("$f")
+          done < <(find "$OBJ_DIR" -name '*.class' -print0)
+          [ "${#CLASS_FILES[@]}" -gt 0 ] || { echo "::error::No .class files found in $OBJ_DIR"; exit 1; }
+
+          "$D8" --no-desugaring --min-api 21 --output "$DEX_TMP" "${CLASS_FILES[@]}"
+          zip -j -u "$WORK_APK" "$DEX_TMP/classes.dex"
+          "$ZIPALIGN" -f 4 "$WORK_APK" "$ALIGNED_APK"
 
           PROP=branding/keystore.properties
           KS_FILE="$(grep '^keystore.file=' "$PROP" | cut -d= -f2- | tr -d '[:space:]')"
@@ -161,21 +223,85 @@ jobs:
           KS_PASS="$(grep '^keystore.password=' "$PROP" | cut -d= -f2- | tr -d '[:space:]')"
           KS_KEY_PASS="$(grep '^keystore.key_password=' "$PROP" | cut -d= -f2- | tr -d '[:space:]')"
 
-          BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
-          APKSIGNER="$BUILD_TOOLS/apksigner"
-          echo "Using apksigner from $BUILD_TOOLS"
-
           OUT="Loyal-Defender-v${VERSION}.apk"
           "$APKSIGNER" sign \
+            --min-sdk-version 21 \
             --ks "$KS_FILE" \
             --ks-key-alias "$KS_ALIAS" \
             --ks-pass "pass:$KS_PASS" \
             --key-pass "pass:$KS_KEY_PASS" \
             --out "$OUT" \
-            "$UNSIGNED_APK"
+            "$ALIGNED_APK"
 
-          "$APKSIGNER" verify --print-certs "$OUT"
+          "$APKSIGNER" verify --verbose --print-certs --min-sdk-version 21 "$OUT"
+          rm -rf "$DEX_TMP"
           echo "SIGNED_APK=$OUT" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------------
+      # Static APK verification gate (catches packaging regressions before publish)
+      # ------------------------------------------------------------------
+      - name: Verify APK integrity (manifest, ABIs, DEX 035, 16KB align, assets)
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          AAPT2="$BUILD_TOOLS/aapt2"
+          READELF="$(find "$NDK_HOME/toolchains/llvm/prebuilt" -name llvm-readelf | head -1)"
+          APK="$SIGNED_APK"
+          INSPECT="$(mktemp -d)"
+          unzip -q "$APK" -d "$INSPECT"
+
+          # 1. Verify badging & manifest attributes
+          BADGING="$("$AAPT2" dump badging "$APK")"
+          echo "$BADGING" | grep -q "package: name='io.github.albraa776.loyaldefender'" || { echo "::error::Wrong package name in badging"; exit 1; }
+          echo "$BADGING" | grep -Eq "(minSdkVersion|sdkVersion):'21'" || { echo "::error::Missing minSdkVersion 21"; exit 1; }
+          echo "$BADGING" | grep -q "targetSdkVersion:'35'" || { echo "::error::Missing targetSdkVersion 35"; exit 1; }
+          echo "$BADGING" | grep -Eq "uses-gl-es: *'0x0*20000'" || { echo "::error::Missing uses-gl-es 2.0 (got: $(echo "$BADGING" | grep -i gl | tr '\n' ' '))"; exit 1; }
+          echo "$BADGING" | grep -q "launchable-activity:" || { echo "::error::Missing launchable-activity"; exit 1; }
+
+          XMLTREE="$("$AAPT2" dump xmltree --file AndroidManifest.xml "$APK")"
+          echo "$XMLTREE" | grep -Eq "android:exported.*(=true|0xffffffff)" || { echo "::error::Missing android:exported=true (got: $(echo "$XMLTREE" | grep -i exported | tr '\n' ' '))"; exit 1; }
+          echo "$XMLTREE" | grep -Eq "android:extractNativeLibs.*(=true|0xffffffff)" || { echo "::error::Missing android:extractNativeLibs=true (got: $(echo "$XMLTREE" | grep -i extractNativeLibs | tr '\n' ' '))"; exit 1; }
+          echo "$XMLTREE" | grep -q 'loyaldefender' || { echo "::error::Missing loyaldefender in AndroidManifest.xml"; exit 1; }
+
+          # 2. Verify all 4 ABIs ship libloyaldefender.so matching System.loadLibrary
+          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+            SO="$INSPECT/lib/$abi/libloyaldefender.so"
+            test -f "$SO" || { echo "::error::Missing $SO in APK"; exit 1; }
+          done
+          if find "$INSPECT/lib" -name '*loyal-defender*' | grep -q .; then
+            echo "::error::Unexpected hyphenated libloyal-defender.so found in APK"
+            exit 1
+          fi
+
+          # 3. Verify 16 KB ELF LOAD alignment on 64-bit ABIs (Android 15/16)
+          for abi in arm64-v8a x86_64; do
+            SO="$INSPECT/lib/$abi/libloyaldefender.so"
+            if ! "$READELF" -l "$SO" | awk '/LOAD/{print $NF}' | grep -Eq '^0x(4000|8000|10000)$'; then
+              echo "::error::$abi libloyaldefender.so lacks 16KB ELF LOAD alignment"
+              "$READELF" -l "$SO" | head -n 30 | while IFS= read -r l; do echo "::error::$l"; done
+              exit 1
+            fi
+          done
+
+          # 4. Verify DEX 035 magic (API 21+) and matching library string
+          DEX_MAGIC="$(python3 -c "d=open('$INSPECT/classes.dex','rb').read(8); print(d.decode('ascii','replace').replace('\n','\\\\n').replace('\x00','\\\\0'))")"
+          [ "$DEX_MAGIC" = 'dex\n035\0' ] || { echo "::error::Unexpected classes.dex magic '$DEX_MAGIC' (want dex\\n035\\0)"; exit 1; }
+          python3 -c "d=open('$INSPECT/classes.dex','rb').read(); assert b'loyaldefender' in d, 'loyaldefender missing from classes.dex'"
+
+          # 5. Verify assets: zero JPEGs, zero WAVs, all 32 OGGs, all 82 PNGs
+          JPG_COUNT="$(find "$INSPECT/assets" -iname '*.jpg' -o -iname '*.jpeg' | wc -l)"
+          WAV_COUNT="$(find "$INSPECT/assets" -iname '*.wav' | wc -l)"
+          OGG_COUNT="$(find "$INSPECT/assets/sfx" -name '*.ogg' | wc -l)"
+          PNG_COUNT="$(find "$INSPECT/assets/art" -name '*.png' | wc -l)"
+          [ "$JPG_COUNT" -eq 0 ] || { echo "::error::Found $JPG_COUNT JPEG files in APK"; exit 1; }
+          [ "$WAV_COUNT" -eq 0 ] || { echo "::error::Found $WAV_COUNT WAV files in APK"; exit 1; }
+          [ "$OGG_COUNT" -eq 32 ] || { echo "::error::Expected 32 OGG files, found $OGG_COUNT"; exit 1; }
+          [ "$PNG_COUNT" -eq 82 ] || { echo "::error::Expected 82 PNG files, found $PNG_COUNT"; exit 1; }
+          test -f "$INSPECT/assets/font/joystix.otf" || { echo "::error::Missing assets/font/joystix.otf"; exit 1; }
+
+          SIZE_BYTES="$(stat -c%s "$APK")"
+          echo "::notice::APK verified OK: $APK (${SIZE_BYTES} bytes), 4 ABIs (arm64-v8a/armeabi-v7a/x86_64/x86), DEX 035 (API 21-36), 16KB ELF aligned, 82 PNGs, 32 OGGs, exported=true."
+          rm -rf "$INSPECT"
 
       # ------------------------------------------------------------------
       # Source ZIP from git HEAD (tracked files only; never build outputs)
@@ -195,14 +321,85 @@ jobs:
             Loyal-Defender-source-v*.zip
           if-no-files-found: error
 
-      # ------------------------------------------------------------------
-      # GitHub Release (tag pushes only)
-      # ------------------------------------------------------------------
+  # ------------------------------------------------------------------
+  # Real emulator smoke tests: lowest supported API (22, x86), the long-lived
+  # API 28 leg, and a modern API 34 (x86_64, google_apis) — all on ubuntu.
+  #
+  # Blocking semantics (pragmatic call): artifact upload happens INSIDE the
+  # `apk` job and does not depend on this job, so green artifacts always
+  # upload even if an emulator leg flakes. Publishing a GitHub Release (v*
+  # tags) DOES require every emulator leg to pass (fail-fast: false so all
+  # three always run to completion and one flaky API never masks another).
+  # If an emulator image ever proves chronically flaky upstream, the minimal
+  # change is `continue-on-error: true` on this job — artifacts still upload,
+  # but releases would then publish without that leg's green light, so only
+  # do it deliberately.
+  # ------------------------------------------------------------------
+  smoke-test-android:
+    name: Smoke-test APK on Android ${{ matrix.api-level }} (${{ matrix.arch }})
+    needs: apk
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Android 5.1 — the minSdk floor (DEX 035, extractNativeLibs path).
+          - api-level: 22
+            arch: x86
+            target: default
+          # Android 9 — the original smoke-test leg, kept.
+          - api-level: 28
+            arch: x86_64
+            target: default
+          # Android 14 — modern target SDK behavior (insets, back gesture).
+          - api-level: 34
+            arch: x86_64
+            target: google_apis
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built APK
+        uses: actions/download-artifact@v4
+        with:
+          name: Loyal-Defender-v${{ needs.apk.outputs.version_name }}
+          path: artifacts
+
+      - name: Enable KVM group permissions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Boot Android ${{ matrix.api-level }} emulator and run launch + gameplay smoke test
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          arch: ${{ matrix.arch }}
+          target: ${{ matrix.target }}
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: bash scripts/android_smoke_test.sh
+
+  # ------------------------------------------------------------------
+  # GitHub Release (tag pushes only — gated on APK verification + all
+  # emulator smoke tests)
+  # ------------------------------------------------------------------
+  publish:
+    name: Publish GitHub Release
+    needs: [apk, smoke-test-android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: Loyal-Defender-v${{ needs.apk.outputs.version_name }}
+          path: release-files
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            Loyal-Defender-v*.apk
-            Loyal-Defender-source-v*.zip
+            release-files/Loyal-Defender-v*.apk
+            release-files/Loyal-Defender-source-v*.zip
           generate_release_notes: true

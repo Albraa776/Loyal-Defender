@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+# End-to-end Android emulator smoke test (invoked by .github/workflows/release.yml).
+#
+# Installs the signed APK, launches MainActivity, and drives the real UI:
+#   Welcome -> SETTINGS -> toggle PARTICLES (persist save.json) -> Back
+#   -> PLAY -> EASY (match starts) -> fire a rocket
+# After every scripted tap it captures `adb exec-out screencap -p` and asserts
+# the screen actually CHANGED (ImageMagick `compare -metric AE` with a fuzz
+# margin, vs the previous frame) so dead taps / wrong coordinates fail loudly.
+# Finally asserts the persisted save.json (via adb root — emulator images only,
+# the release APK is not debuggable) and scans logcat once for fatal errors.
+set -euo pipefail
+
+PKG="io.github.albraa776.loyaldefender"
+
+emit_err() {
+  local msg="$1"
+  local enc
+  enc="$(printf '%s' "$msg" | tail -c 3500 | python3 -c "import sys; print(sys.stdin.read().replace('%','%25').replace('\r','').replace('\n','%0A'))")"
+  echo "::error::$enc"
+}
+
+APK="$(ls artifacts/Loyal-Defender-v*.apk | head -1)"
+if [ ! -f "$APK" ]; then
+  emit_err "No APK found in artifacts/"
+  exit 1
+fi
+
+REL="$(adb shell getprop ro.build.version.release | tr -d '\r\n')"
+SDK="$(adb shell getprop ro.build.version.sdk | tr -d '\r\n')"
+echo "Installing $APK on Android $REL (API $SDK)"
+if ! INSTALL_OUT="$(adb install -r "$APK" 2>&1)"; then
+  emit_err "adb install failed on Android $REL (API $SDK): $INSTALL_OUT"
+  exit 1
+fi
+adb logcat -c
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+# Absolute-difference pixel count between two PNGs (ImageMagick compare AE).
+# $1 = fuzz percent, $2 $3 = files. Works with IM7 (magick) and IM6 (compare).
+# UNQUOTED on use: "magick compare" must word-split into two commands.
+AE_COUNT="$(command -v magick >/dev/null 2>&1 && echo 'magick compare' || echo 'compare')"
+FATAL_RE="FATAL EXCEPTION|UnsatisfiedLinkError|SIGSEGV|SIGABRT|panicked at|EGL_BAD"
+
+check_fatal_logcat() {
+  local stage="$1"
+  local log
+  log="$(adb logcat -d 2>/dev/null || true)"
+  if echo "$log" | grep -Eq "$FATAL_RE"; then
+    local tail
+    tail="$(echo "$log" | grep -E "$FATAL_RE|SAPP|AndroidRuntime" | tail -n 60 || true)"
+    emit_err "Fatal error in Android $REL logcat after $stage: $tail"
+    exit 1
+  fi
+}
+
+check_pid() {
+  local stage="$1"
+  local pid
+  pid="$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r\n' || true)"
+  if [ -z "$pid" ]; then
+    check_fatal_logcat "$stage (process gone)"
+    emit_err "App exited during $stage on Android $REL (API $SDK) with no fatal logcat line — aborting."
+    exit 1
+  fi
+  echo "$pid"
+}
+
+screencap() {
+  adb exec-out screencap -p > "$1" || true
+}
+
+# Assert two frames differ by at least $2 AE pixels (fuzz $3%); "$1" names the
+# transition. Menu transitions (dim overlays appear/disappear) change nearly
+# every pixel; the fire step asserts a small absolute count (rocket + flash).
+assert_changed() {
+  local stage="$1" min_ae="$2" fuzz="$3" before="$4" after="$5"
+  local ae_raw ae
+  ae_raw="$($AE_COUNT -metric AE -fuzz "$fuzz" "$before" "$after" null: 2>&1 | tail -n 1 || true)"
+  ae="$(echo "$ae_raw" | grep -Eo '[0-9]+' | head -n 1 || true)"
+  if [ -z "$ae" ]; then
+    emit_err "Screen capture for '$stage' is not a comparable PNG (compare output: '$ae_raw')"
+    exit 1
+  fi
+  if [ "$ae" -lt "$min_ae" ]; then
+    emit_err "'$stage' tap had no visible effect on Android $REL: only $ae pixels changed (need >= $min_ae, fuzz $fuzz%). Wrong tap coordinates or stuck UI?"
+    exit 1
+  fi
+  echo "[$stage] AE=$ae (min $min_ae, fuzz $fuzz%)"
+}
+
+# Launch + loading gate -------------------------------------------------------
+START_OUT="$(adb shell am start -W -n "$PKG/.MainActivity" 2>&1 || true)"
+echo "$START_OUT"
+sleep 12
+
+PID1="$(check_pid "launch")"
+check_fatal_logcat "launch"
+
+# ---------------------------------------------------------------------------
+# Tap geometry, re-derived from game/src/app.rs button_row() + ui.rs ui_scale()
+# (this mirrors the code, so the test breaks loudly if the layout changes).
+# Logical screen = physical/density; fractions are preserved so we compute in
+# logical pixels and multiply by density for `input tap`.
+# ---------------------------------------------------------------------------
+WH="$(adb shell wm size | awk '/Physical size:/{print $3}' | tr -d '\r')"
+DPI_UNITS="$(adb shell wm density | awk -F': ' '/density/{d=$2} END{print d}' | tr -d '\r')"
+[ -n "$DPI_UNITS" ] || DPI_UNITS="$(adb shell getprop ro.sf.lcd_density | tr -d '\r')"
+read -r LW LH < <(python3 -c "a,b=map(int,'$WH'.split('x')); print(max(a,b), min(a,b))")
+echo "Physical: ${WH} (landscape ${LW}x${LH}), density ${DPI_UNITS}dpi"
+
+TAPS="$(python3 - "$LW" "$LH" "$DPI_UNITS" <<'PY'
+import sys
+
+lw, lh, dpi_units = (float(a) for a in sys.argv[1:4])
+# DisplayMetrics.density is dpi/160 (160 = mdpi baseline); the app's logical
+# screen is physical pixels divided by that scale (ui.rs touch_screen_pos).
+dpi = dpi_units / 160.0
+sw, sh = lw / dpi, lh / dpi
+u = max(0.55, min(2.0, min(sw / 800.0, sh / 480.0)))
+
+def tap_raw(lx, ly):
+    return str(int(round(lx * dpi))), str(int(round(ly * dpi)))
+
+# Welcome row (app.rs:4 buttons incl. PLAY..SETTINGS, cy = sh*0.50).
+s4 = min(62.0 * u, sw * 0.88 / 5.02)
+play_x, play_y = tap_raw(sw / 2.0 - 2.01 * s4, sh * 0.50)
+settings_x, _ = tap_raw(sw / 2.0 - 2.01 * s4 + 3 * 1.34 * s4, sh * 0.50)
+
+# Difficulty row (5 buttons, Easy = index 1, cy = sh*0.52).
+s5 = min(62.0 * u, sw * 0.88 / 6.36)
+easy_x, easy_y = tap_raw(sw / 2.0 - 1.34 * s5, sh * 0.52)
+
+# Settings panel (app.rs screen_settings): PARTICLES toggle sits at
+# row_x = rect.x + 34*su, y = rect.y + 232*su + 4*su; Back at bottom-right.
+pw = min(500.0 * u, sw * 0.84)
+ph = min(290.0 * u, sh * 0.84)
+su = min(ph / 290.0, pw / 500.0)
+rx, ry = sw / 2.0 - pw / 2.0, sh / 2.0 - ph / 2.0
+box_s = max(13.0 * su * 1.25, 16.0)
+toggle_x, toggle_y = tap_raw(rx + 34.0 * su + box_s * 0.4, ry + 236.0 * su + box_s * 0.4)
+btn_s = min(56.0 * u, sh * 0.16)
+back_x, back_y = tap_raw(sw - btn_s * 0.72, sh - btn_s * 0.72)
+
+# Fire into the sky (65% width, 25% height — raw fractions are preserved).
+fire_x, fire_y = tap_raw(sw * 0.65, sh * 0.25)
+
+for name, (x, y) in [
+    ("PLAY", (play_x, play_y)),
+    ("SETTINGS", (settings_x, settings_y)),
+    ("TOGGLE", (toggle_x, toggle_y)),
+    ("SETTINGS_BACK", (back_x, back_y)),
+    ("EASY", (easy_x, easy_y)),
+    ("FIRE", (fire_x, fire_y)),
+]:
+    print(f"{name}_X={x}")
+    print(f"{name}_Y={y}")
+PY
+)"
+eval "$TAPS"
+echo "Tap plan: $(echo "$TAPS" | tr '\n' ' ')"
+
+TOTAL_PX=$((LW * LH))
+TRANSITION_MIN=$((TOTAL_PX / 4)) # dim overlay appears/disappears: ~all pixels
+
+# ---------------------------------------------------------------------------
+# 1. Welcome -> SETTINGS (dim overlay appears) -> toggle PARTICLES -> Back
+#    The toggle writes save.json immediately (persist.rs SaveData::save).
+# ---------------------------------------------------------------------------
+screencap /tmp/f_welcome.png
+[ -s /tmp/f_welcome.png ] || { emit_err "screencap produced no data"; exit 1; }
+
+adb shell input tap "$SETTINGS_X" "$SETTINGS_Y" || true
+sleep 2
+screencap /tmp/f_settings.png
+assert_changed "Welcome->Settings" "$TRANSITION_MIN" 12 /tmp/f_welcome.png /tmp/f_settings.png
+
+adb shell input tap "$TOGGLE_X" "$TOGGLE_Y" || true
+sleep 1
+screencap /tmp/f_toggled.png
+assert_changed "Particles toggle" 500 0 /tmp/f_settings.png /tmp/f_toggled.png
+
+adb shell input tap "$SETTINGS_BACK_X" "$SETTINGS_BACK_Y" || true
+sleep 2
+screencap /tmp/f_back_welcome.png
+assert_changed "Settings->Welcome" "$TRANSITION_MIN" 12 /tmp/f_toggled.png /tmp/f_back_welcome.png
+
+# ---------------------------------------------------------------------------
+# 2. Persistence assert: save.json must exist after the settings write.
+#    The release APK is not debuggable, so use adb root (supported on the
+#    emulator images this job uses: default x86/x86_64 and google_apis).
+# ---------------------------------------------------------------------------
+adb root >/dev/null 2>&1 || true
+sleep 2
+# `test` result via stdout: old adb shells do not propagate remote exit codes.
+saved="$(adb shell "test -f '/data/data/$PKG/files/save.json' && echo present" 2>/dev/null | tr -d '\r\n')"
+if [ "$saved" != "present" ]; then
+  saved="$(adb shell "test -f '/data/user/0/$PKG/files/save.json' && echo present" 2>/dev/null | tr -d '\r\n')"
+fi
+if [ "$saved" != "present" ]; then
+  emit_err "save.json was not persisted after the settings save (Android $REL). persist.rs data_dir() or the Android files dir resolution is broken."
+  exit 1
+fi
+echo "save.json persisted OK"
+
+# ---------------------------------------------------------------------------
+# 3. Welcome -> PLAY (difficulty screen) -> EASY (match starts) -> FIRE
+# ---------------------------------------------------------------------------
+adb shell input tap "$PLAY_X" "$PLAY_Y" || true
+sleep 2
+screencap /tmp/f_difficulty.png
+assert_changed "Welcome->Difficulty" "$TRANSITION_MIN" 12 /tmp/f_back_welcome.png /tmp/f_difficulty.png
+
+adb shell input tap "$EASY_X" "$EASY_Y" || true
+sleep 4
+screencap /tmp/f_playing.png
+assert_changed "Difficulty->Playing" "$TRANSITION_MIN" 12 /tmp/f_difficulty.png /tmp/f_playing.png
+
+adb shell input tap "$FIRE_X" "$FIRE_Y" || true
+sleep 2
+screencap /tmp/f_fired.png
+assert_changed "Fire rocket" 2000 8 /tmp/f_playing.png /tmp/f_fired.png
+
+# ---------------------------------------------------------------------------
+# 4. Still alive + one final single logcat scan for fatal errors
+# ---------------------------------------------------------------------------
+check_pid "after gameplay taps"
+check_fatal_logcat "the full run"
+
+echo "::notice::Android $REL (API $SDK) emulator smoke test PASSED! PID $PID1, save.json persisted, every scripted tap changed the screen, zero fatal logcat lines."

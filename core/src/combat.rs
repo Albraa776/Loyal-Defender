@@ -11,8 +11,11 @@ pub const HP: i32 = 80;
 pub const START_LIVES: i32 = 3;
 /// Player rocket cooldown ms (`RocketLauncher.e()`: `c + 200 < now`) → 5 ticks.
 pub const ROCKET_COOLDOWN_TICKS: i32 = 5;
-/// Dud bomb fuse (`bvm`: 2 s wall-clock) → 50 ticks at 25 Hz.
-pub const DUD_FUSE_TICKS: i32 = 50;
+/// Dud bomb fuse → 75 ticks (3 s) at 25 Hz. Ground truth `bvm.e()`
+/// (d/bvm.java:97-109): the countdown value is `2 - elapsed_seconds` and the
+/// bomb explodes when it reaches **−1**, i.e. 3 s after the fuse starts
+/// (displayed digits 2, 1, 0 — the spec's "2 s fuse" misread the display).
+pub const DUD_FUSE_TICKS: i32 = 75;
 /// Grenade fuse (`bvy`: 5000 ms wall-clock) → 125 ticks at 25 Hz.
 pub const GRENADE_FUSE_TICKS: i32 = 125;
 /// Parachute freefall death threshold (`bvu.d()` case 0: counter > 9.5).
@@ -128,8 +131,13 @@ pub fn paradropper_payload(rng: &mut GameRng) -> crate::entities::UnitKind {
     }
 }
 
-/// Paragunner action (`bwk.c()`): 1/200 per frame when a gun exists, then
-/// 1/2 grenade else rocket (`bvh.a(2) == 0` → grenade).
+/// Paragunner action (`bwk.c()`, d/bwk.java:29-41): 1/200 per frame, then
+/// 1/2 grenade else rocket (`bvh.a(2) == 0` → grenade). The original has **no
+/// distance gate**: `Game.b(bwh)` (Game.java:278-292) returns the nearest gun
+/// by |Δx| alone, so the spec's "when the gun is near" is a misnomer. Note the
+/// original checks the gun *between* the two rolls (a missing gun returns
+/// before the grenade roll); `GameState::paragunner_fire` preserves that
+/// ordering, this helper is the combined decision for direct callers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParagunnerAction {
     None,
@@ -158,9 +166,10 @@ pub fn roll_crate_kind(rng: &mut GameRng) -> crate::entities::CrateKind {
     }
 }
 
-/// Nuke air-burst resolution (`bwf.a()`): `bvh.a(1) == 0` is *always* true, so
-/// a shot-down nuke ALWAYS disarms ("Disarmed! Get the warhead!") — the spec's
-/// 50% guess was wrong; recorded as a resolved [VERIFY] gap.
+/// Nuke air-burst resolution (`bwf.a()`, d/bwf.java:30-40): `bvh.a(1) == 0`
+/// is *always* true (`nextInt(1)`), so a shot-down nuke ALWAYS disarms
+/// ("Disarmed! Get the warhead!") — the spec's 50% guess was wrong; recorded
+/// as a resolved [VERIFY] gap against the decompiled ground truth.
 pub const NUKE_ALWAYS_DISARMS: bool = true;
 
 /// `bvk.a(bwq)` — bullet hit resolution for a non-crashing plane.

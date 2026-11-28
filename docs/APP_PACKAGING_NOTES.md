@@ -11,68 +11,82 @@ changes to the game sources.
 | ------------- | ---------------------------------- |
 | App name      | `Loyal Defender`                   |
 | applicationId | `io.github.albraa776.loyaldefender`|
-| versionName   | `1.0.0` (must equal `version.properties`) |
-| versionCode   | `1`                                |
+| versionName   | `1.0.1` (must equal `version.properties`) |
+| versionCode   | `2` (installs as an UPDATE over the released 1.0.0 / code 1) |
 | orientation   | landscape                          |
 | minSdk        | 21                                 |
 | targetSdk     | 35                                 |
-| ABIs          | arm64-v8a, armeabi-v7a, x86_64 (one universal APK) |
+| ABIs          | arm64-v8a, armeabi-v7a, x86_64, x86 (one universal APK) |
 
 ## Required `game/Cargo.toml`
 
 The Android pipeline uses **cargo-quad-apk** (not-fl3), which reads
-`[package.metadata.android]` from the game crate. Required content:
+`[package.metadata.android]` from the game crate.
+
+> **CRITICAL:** `cargo-quad-apk` runs `MainActivity.java`'s
+> `System.loadLibrary(package_name_tail)`, where `package_name_tail` is the last
+> segment of `package_name` (`io.github.albraa776.loyaldefender` →
+> `"loyaldefender"`). Therefore the crate's binary target **MUST** be named
+> `loyaldefender` (no hyphens or underscores!) so `cargo-quad-apk` ships
+> `libloyaldefender.so` rather than `libloyal-defender.so` (which would crash at
+> launch with `UnsatisfiedLinkError`).
+
+Required content:
 
 ```toml
 [package]
-name = "loyal-defender"
-version = "1.0.0"        # MUST equal version.properties VERSION_NAME
+name = "loyaldefender"
+version = "1.0.1"        # MUST equal version.properties VERSION_NAME
 edition = "2021"
 
 [lib]
-# Optional but harmless; "lib" keeps logic usable from tests/examples.
-# The Android APK is built from the [[bin]] target (see below), not from this.
-crate-type = ["lib", "cdylib"]
+name = "loyal_defender"
+path = "src/lib.rs"
 
 [dependencies]
-macroquad = "0.4"
-# core crate: use whatever name the core agent picked, path dependency:
-# loyal-defender-core = { path = "../core" }
+macroquad = { version = "0.4", features = ["audio"] }
+loyal-defender-core = { path = "../core" }
 
 # ---- Android packaging metadata (cargo-quad-apk format) ----
 [package.metadata.android]
 package_name = "io.github.albraa776.loyaldefender"
 label = "Loyal Defender"
-version_code = 1          # MUST equal version.properties VERSION_CODE
-version_name = "1.0.0"    # MUST equal VERSION_NAME
+version_code = 2          # MUST equal version.properties VERSION_CODE
+version_name = "1.0.1"    # MUST equal VERSION_NAME
 
-# compile/target SDK; platform android-35 is available in CI
 android_version = 35
 target_sdk_version = 35
 min_sdk_version = 21
 
-# one universal APK with all three ABIs
+# One universal APK with all four Android ABIs
 build_targets = [
     "aarch64-linux-android",
     "armv7-linux-androideabi",
+    "i686-linux-android",
     "x86_64-linux-android",
 ]
 
-# Paths are relative to game/:
-assets = "assets/"       # game/assets is packaged into the APK
-res = "res/"             # generated in CI from branding/icon.png (git-ignored)
+assets = "assets/"
+res = "res/"
 icon = "@mipmap/ic_launcher"
 
 fullscreen = true
-opengles_version_major = 3   # matches macroquad/miniquad default GLES3 backend
-opengles_version_minor = 2
+opengles_version_major = 2
+opengles_version_minor = 0
+
+[package.metadata.android.application_attributes]
+"android:allowBackup" = "true"
+"android:extractNativeLibs" = "true"
 
 [package.metadata.android.activity_attributes]
-# Landscape is a hard requirement:
-"android:screenOrientation" = "landscape"
-# Without configChanges the activity restarts on rotation/resizes and the
-# game state would be lost:
-"android:configChanges" = "orientation|keyboardHidden|screenSize|screenLayout"
+"android:exported" = "true"
+"android:launchMode" = "singleTask"
+"android:screenOrientation" = "sensorLandscape"
+# NOTE: cargo-quad-apk always emits android:configChanges =
+# "orientation|keyboardHidden|screenSize" on the activity itself, so declaring
+# it (or the wider screenLayout|smallestScreenSize|uiMode set) here as well is
+# a duplicate-attribute aapt2 error. Rotation/resize restart protection comes
+# from the packager's built-in attribute; see "Split-screen caveat" below.
 ```
 
 **Do NOT add** `[package.metadata.android] signing`, `uses_permission`, or any
@@ -116,11 +130,93 @@ appends glue code that exports `extern "C" fn quad_main()` calling
 
 - Keep the game logic reachable from this bin (either directly in the crate
   or via the `[lib]` target / `core` crate).
-- The default bin name equals the package name (`loyal-defender`); keep it
-  that way — the pipeline expects `loyal-defender.apk`. Do not add extra
-  `[[bin]]` targets.
-- The window conf is desktop-only cosmetics; on Android the manifest controls
-  orientation/fullscreen.
+- The binary name **must** stay `loyaldefender` (matching the last component of
+  `package_name = "io.github.albraa776.loyaldefender"` so `libloyaldefender.so`
+  loads cleanly in `MainActivity.java`) — the pipeline expects `loyaldefender.apk`.
+  Do not add extra `[[bin]]` targets.
+- All art assets under `game/assets/art/` **must be PNGs** (macroquad builds
+  `image` with only the PNG decoder enabled; JPEGs panic on decode). Unit tests
+  in `game/src/assets.rs` enforce this.
+
+## Java glue injection via `game/quad.toml` (Back button + cutout padding)
+
+cargo-quad-apk (pinned commit `d411c8fe1c08339e46d7dc6b40ac04ea5e3a01b6`,
+verified from its source: `src/ops/build/util.rs` `collect_java_files` /
+`read_quad_toml` and `src/ops/build/preprocessor.rs`
+`preprocess_main_activity`) reads a `quad.toml` from the root of every package
+in the resolved workspace. Its `main_activity_inject` field names a Java
+template whose `//% SLOT ... //% END` blocks are spliced into miniquad's
+`java/MainActivity.java` (miniquad 0.4.11) before javac. Slot names in that
+pin: `IMPORTS`, `QUAD_SURFACE_ON_CREATE_INPUT_CONNECTION`,
+`RESIZING_LAYOUT_BODY`, `RESIZING_LAYOUT_CONSTRUCTOR`,
+`RESIZING_LAYOUT_ON_APPLY_WINDOW_INSETS`, `MAIN_ACTIVITY_BODY`,
+`MAIN_ACTIVITY_ON_CREATE`, `MAIN_ACTIVITY_ON_RESUME`, `MAIN_ACTIVITY_ON_PAUSE`,
+`MAIN_ACTIVITY_ON_ACTIVITY_RESULT`.
+
+`game/quad.toml` registers `android/main_activity_inject.java`, which uses:
+
+- `MAIN_ACTIVITY_BODY` — an `Activity.dispatchKeyEvent` override that consumes
+  `KEYCODE_BACK` and forwards it to the QuadSurface (miniquad's `onKey`
+  already maps it to `KeyCode::Back` for Rust). This is why the system Back
+  button/gesture pauses or navigates instead of force-exiting mid-game.
+  miniquad's own `onBackPressed()` (which calls `super.onBackPressed()` and
+  finishes the activity) cannot be redefined in the class-body slot — a
+  duplicate method is a javac error — so the interception happens one step
+  earlier in `dispatchKeyEvent`. The generated manifest does not set
+  `android:enableOnBackInvokedCallback`, so Android 13/14 gesture navigation
+  still delivers `KEYCODE_BACK` through the legacy path this relies on.
+- `RESIZING_LAYOUT_BODY` + `RESIZING_LAYOUT_ON_APPLY_WINDOW_INSETS` — display
+  cutout insets are recorded in the `onApplyWindowInsets` slot and applied by
+  a `setPadding` override in the body slot. The override is required because
+  the injected insets-slot code runs BEFORE the template's own
+  systemBars-only `setPadding` pass; the cutout contribution would otherwise
+  be overwritten. Result: HUD/title never sit under the notch on 19.5:9
+  phones. (miniquad's glue pads only `WindowInsets.Type.systemBars()`.)
+
+**Rust side contract** (`game/src/app.rs`): treat `KeyCode::Back` exactly like
+the pause key while playing (pause overlay; Back again resumes) and as back
+navigation on sub-screens (Difficulty/Settings/Help/Highscores → Welcome,
+GameOver → MENU); on Welcome it does nothing. Back must never exit the app.
+
+## Lazy music memory contract
+
+quad-snd stores every sound as decoded f32 PCM. The two theme loops
+(`menu_theme_loop`, `game_theme_loop`) hold tens of MB decoded — eagerly
+decoding both at startup risks the LMK killing the game on 2 GB Android Go
+devices. Therefore:
+
+- `assets::SFX_FILES` (eager, 30 entries) must NOT contain the loops.
+- `assets::MUSIC_FILES` (2 entries) are decoded lazily on FIRST use of their
+  music slot (`Audio::set_music` → `Assets::decode_music`): menu theme when
+  the menu is entered, game theme when a match starts.
+- When the music slot switches, the previous loop's decoded PCM is dropped
+  (`Assets::drop_music`) — at most one loop stays resident at any time.
+- `gameover` is an eagerly-loaded SFX (small), not a lazy loop.
+
+Tests in `game/src/assets.rs` (audio magic validation, lazy-set membership)
+and `game/src/audio.rs` (slot-transition state machine) guard this contract.
+
+## Split-screen caveat
+
+Entering split-screen resizes the window; because cargo-quad-apk hardcodes
+`android:configChanges="orientation|keyboardHidden|screenSize"`, the activity
+is NOT restarted, and the Rust world re-adapts on the observed viewport drift
+(menus rebuild the decorative world; an active match restarts at the new
+size — the drift is expected within the first moments of a match, when the
+Android inset settle race corrects the world dimensions). `smallestScreenSize`
+**cannot** be added to `activity_attributes` because it would duplicate the
+packager's own `android:configChanges` attribute (aapt2 duplicate-attribute
+error, see the Cargo.toml sample above); a true multi-window restart policy
+would require an upstream cargo-quad-apk change.
+
+## Menus are pointer-only
+
+All menus are touch/mouse driven (`ui::Button`, `ui::TextButton`, sliders).
+There is no D-pad/keyboard focus traversal, so Android TV remote navigation
+is future work. The game plays fine with a keyboard once a match starts
+(movement/fire keys in Help), but entering a match from the menu requires a
+pointer (or touch). The Back key is wired (see above); on TV remotes the Back
+button therefore works, but selection requires pointer emulation.
 
 ## Version single source of truth
 

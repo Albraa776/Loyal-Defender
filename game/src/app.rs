@@ -20,7 +20,7 @@ use crate::ui;
 /// Fixed simulation step (core is 25 Hz).
 const TICK: f32 = 0.04;
 
-/// Window configuration (desktop cosmetics; Android uses the manifest).
+/// Window configuration (desktop cosmetics; Android enables immersive fullscreen).
 pub fn conf() -> Conf {
     Conf {
         window_title: "Loyal Defender".to_owned(),
@@ -28,6 +28,7 @@ pub fn conf() -> Conf {
         window_height: 480,
         window_resizable: true,
         high_dpi: true,
+        fullscreen: cfg!(target_os = "android"),
         ..Default::default()
     }
 }
@@ -69,6 +70,9 @@ pub struct App {
     paused: bool,
     save: SaveData,
     pending: Option<PendingWorld>,
+    /// Armed while `Screen::Playing` so viewport drift (Android insets settling
+    /// right after a match starts, or window resizes) re-adapts the world.
+    playing_adapt_armed: bool,
     name_entry: Option<NameEntry>,
     new_record_rank: Option<usize>,
     /// Hover-sound bookkeeping (index of the currently hovered widget).
@@ -105,8 +109,7 @@ fn difficulty_name(d: Difficulty) -> &'static str {
 }
 
 impl App {
-    pub async fn new() -> Self {
-        let assets = Assets::load().await;
+    pub fn new(assets: Assets) -> Self {
         let save = SaveData::load();
         let seed = now_seed();
         let (w, h) = (
@@ -114,7 +117,7 @@ impl App {
             screen_height().max(240.0) as i32,
         );
         let state = GameState::new(w, h, Difficulty::Easy, seed);
-        let terrain = TerrainRenderer::new(&state.terrain).await;
+        let terrain = TerrainRenderer::new(&state.terrain, &assets);
         let fx = Fx::new(w as f32, h as f32, seed as u64, save.settings.particles);
         Self {
             audio: Audio::new(),
@@ -125,6 +128,7 @@ impl App {
             screen: Screen::Welcome,
             paused: false,
             pending: None,
+            playing_adapt_armed: false,
             name_entry: None,
             new_record_rank: None,
             hover_slot: None,
@@ -134,6 +138,24 @@ impl App {
             state,
             terrain,
         }
+    }
+
+    fn current_world_dims() -> (i32, i32) {
+        (
+            screen_width().round().max(320.0) as i32,
+            screen_height().round().max(240.0) as i32,
+        )
+    }
+
+    fn pause_button_layout() -> (f32, f32, f32) {
+        let u = ui::ui_scale();
+        let size = (38.0 * u).max(30.0);
+        let margin = (10.0 * u).max(8.0);
+        (
+            screen_width() - size / 2.0 - margin,
+            screen_height() - size / 2.0 - margin,
+            size,
+        )
     }
 
     // ------------------------------------------------------------------
@@ -165,44 +187,110 @@ impl App {
         }
     }
 
+    /// Rebuild the world at the current screen dimensions (Android fullscreen
+    /// insets settling or a window resize changed the viewport). With
+    /// `restart_match`, also (re)starts the match for the current difficulty —
+    /// used when the viewport drifts during `Screen::Playing`, where the
+    /// simulation state is dimension-dependent.
+    fn rebuild_world(&mut self, restart_match: bool) {
+        let seed = now_seed();
+        let (w, h) = Self::current_world_dims();
+        let difficulty = self.state.difficulty;
+        let mut events = Vec::new();
+        self.state = GameState::new(w, h, difficulty, seed);
+        if restart_match {
+            self.state.start_game(difficulty, seed, &mut events);
+        }
+        self.terrain = TerrainRenderer::new(&self.state.terrain, &self.assets);
+        self.fx = Fx::new(
+            w as f32,
+            h as f32,
+            seed as u64,
+            self.save.settings.particles,
+        );
+        self.prev = Snapshot::of(&self.state);
+        if restart_match {
+            self.paused = false;
+            self.sim_acc = 0.0;
+            self.input.reset();
+            self.post_tick(&events);
+        }
+    }
+
     // ------------------------------------------------------------------
     // Frame
 
     pub async fn frame(&mut self, dt: f32) {
         let dt = dt.min(0.25);
 
-        // Deferred world transitions (terrain rebuild needs async loads).
+        // Adapt the world if Android fullscreen insets or window resize changed
+        // the viewport dimensions. macroquad exposes no resize event, so the
+        // drift check against screen_width/height is the resize detector.
+        if self.pending.is_none() {
+            let (w, h) = Self::current_world_dims();
+            let drifted = (w - self.state.width).abs() > 16 || (h - self.state.height).abs() > 16;
+            if drifted {
+                if !matches!(self.screen, Screen::Playing | Screen::GameOver) {
+                    // Menus: the world is decorative — rebuild it freely.
+                    self.rebuild_world(false);
+                } else if self.screen == Screen::Playing && self.playing_adapt_armed {
+                    // Insets-settle race at match start: PendingWorld::NewGame
+                    // baked the pre-settle dimensions. On the first observed
+                    // drift after entering Playing (and any later one) rebuild
+                    // the match at the settled viewport size — in that race
+                    // window the run has barely started, so the restart is
+                    // invisible.
+                    self.rebuild_world(true);
+                }
+            }
+        }
+
+        // Deferred world transitions.
         if let Some(p) = self.pending.take() {
             match p {
                 PendingWorld::NewGame(diff) => {
                     let seed = now_seed();
+                    let (w, h) = Self::current_world_dims();
                     let mut events = Vec::new();
+                    self.state = GameState::new(w, h, diff, seed);
                     self.state.start_game(diff, seed, &mut events);
-                    self.terrain = TerrainRenderer::new(&self.state.terrain).await;
+                    self.terrain = TerrainRenderer::new(&self.state.terrain, &self.assets);
+                    self.fx = Fx::new(
+                        w as f32,
+                        h as f32,
+                        seed as u64,
+                        self.save.settings.particles,
+                    );
                     self.prev = Snapshot::of(&self.state);
                     self.screen = Screen::Playing;
                     self.paused = false;
                     self.sim_acc = 0.0;
+                    self.input.reset();
                     self.post_tick(&events);
+                    // Watch for viewport drift (insets settling) from now on.
+                    self.playing_adapt_armed = true;
                 }
                 PendingWorld::BackToMenu => {
                     let seed = now_seed();
-                    self.state = GameState::new(
-                        self.state.width,
-                        self.state.height,
-                        self.state.difficulty,
-                        seed,
+                    let (w, h) = Self::current_world_dims();
+                    self.state = GameState::new(w, h, self.state.difficulty, seed);
+                    self.terrain = TerrainRenderer::new(&self.state.terrain, &self.assets);
+                    self.fx = Fx::new(
+                        w as f32,
+                        h as f32,
+                        seed as u64,
+                        self.save.settings.particles,
                     );
-                    self.terrain = TerrainRenderer::new(&self.state.terrain).await;
                     self.prev = Snapshot::of(&self.state);
                     self.screen = Screen::Welcome;
                     self.paused = false;
                     self.name_entry = None;
                     self.new_record_rank = None;
+                    self.input.reset();
                 }
                 PendingWorld::NewTerrain => {
                     self.state.generate_new_terrain(now_seed());
-                    self.terrain = TerrainRenderer::new(&self.state.terrain).await;
+                    self.terrain = TerrainRenderer::new(&self.state.terrain, &self.assets);
                     self.prev = Snapshot::of(&self.state);
                 }
             }
@@ -212,18 +300,71 @@ impl App {
         match self.screen {
             Screen::Playing if !self.paused => {
                 let gun = self.live_gun_center();
-                self.input.update_pointer(gun, self.state.scale);
-                if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::P) {
+                let (_, view) = world_view(
+                    self.state.width as f32,
+                    self.state.height as f32,
+                    Vec2::ZERO,
+                );
+                let (pcx, pcy, psize) = Self::pause_button_layout();
+                let pause_rect = ui::pause_button_rect(pcx, pcy, psize);
+                self.input
+                    .update_pointer(gun, self.state.scale, &view, Some(pause_rect));
+                if is_key_pressed(KeyCode::Escape)
+                    || is_key_pressed(KeyCode::P)
+                    || is_key_pressed(KeyCode::Back)
+                {
                     self.paused = true;
                     self.input.reset();
                     self.sfx("mouseclick");
                 }
             }
             Screen::Playing => {
-                // Paused: any ESC resumes via the overlay buttons below.
+                // Paused: ESC / P / Back or overlay buttons resume.
+                if is_key_pressed(KeyCode::Escape)
+                    || is_key_pressed(KeyCode::P)
+                    || is_key_pressed(KeyCode::Back)
+                {
+                    self.paused = false;
+                    self.input.reset();
+                    self.sfx("mouseclick");
+                }
             }
             _ => {
                 self.input.reset();
+            }
+        }
+
+        // Android/TV Back navigation (the Java glue intercepts KEYCODE_BACK
+        // before it can finish the activity; see game/android/ and quad.toml).
+        // Back is the pause key in-game and back navigation on sub-screens; on
+        // the Welcome screen it does nothing (never exits the app).
+        if is_key_pressed(KeyCode::Back) {
+            match self.screen {
+                // Playing: the pause/resume branch above already handled Back.
+                Screen::Playing => {}
+                // Name entry must be confirmed before leaving the dialog.
+                Screen::GameOver if self.name_entry.is_some() => {}
+                Screen::GameOver => {
+                    self.pending = Some(PendingWorld::BackToMenu);
+                }
+                Screen::Difficulty => {
+                    self.sfx("mouseclick");
+                    self.screen = Screen::Welcome;
+                }
+                Screen::Settings => {
+                    self.sfx("mouseclick");
+                    self.save.save();
+                    self.screen = Screen::Welcome;
+                }
+                Screen::Help(_) => {
+                    self.sfx("mouseclick");
+                    self.screen = Screen::Welcome;
+                }
+                Screen::Highscores => {
+                    self.sfx("mouseclick");
+                    self.screen = Screen::Welcome;
+                }
+                Screen::Welcome => {}
             }
         }
 
@@ -236,15 +377,17 @@ impl App {
             }
         }
 
-        // Music policy.
+        // Music policy (lazy: theme loops decode on first use of their slot).
         let music = match (self.screen, self.paused) {
             (Screen::Playing, false) => MusicSlot::Game,
             (Screen::Playing, true) => MusicSlot::None,
             (Screen::GameOver, _) => MusicSlot::GameOver,
             _ => MusicSlot::Menu,
         };
+        let music_vol = self.vol(VolumeChannel::Music);
         self.audio
-            .set_music(&self.assets, music, self.vol(VolumeChannel::Music));
+            .set_music(&mut self.assets, music, music_vol)
+            .await;
 
         // FX integration each frame (fire trails, gas wisps, bomb whistles).
         self.frame_visuals(dt);
@@ -560,17 +703,20 @@ impl App {
     // ------------------------------------------------------------------
     // Screens
 
-    fn button_column(&self, names: &[&'static str]) -> Vec<ui::Button> {
+    /// Centered horizontal row of square bitmap buttons (62×62 art) with labels
+    /// underneath, cleanly clear of both the title header and the terrain floor.
+    fn button_row(&self, items: &[(&'static str, &'static str)], cy: f32) -> Vec<ui::Button> {
         let u = ui::ui_scale();
-        let size = 62.0 * u;
-        let gap = size * 0.22;
-        let total = names.len() as f32 * size + (names.len() as f32 - 1.0) * gap;
-        let mut y = screen_height() / 2.0 - total / 2.0 + size / 2.0;
-        let cx = screen_width() / 2.0;
-        let mut out = Vec::new();
-        for name in names {
-            out.push(ui::Button::new(name, cx, y, size));
-            y += size + gap;
+        let n = items.len() as f32;
+        let max_size = (screen_width() * 0.88) / (n + (n - 1.0) * 0.34);
+        let size = (62.0 * u).min(max_size);
+        let gap = size * 0.34;
+        let total = n * size + (n - 1.0) * gap;
+        let mut cx = screen_width() / 2.0 - total / 2.0 + size / 2.0;
+        let mut out = Vec::with_capacity(items.len());
+        for (tex, _) in items {
+            out.push(ui::Button::new(tex, cx, cy, size));
+            cx += size + gap;
         }
         out
     }
@@ -578,17 +724,19 @@ impl App {
     fn screen_welcome(&mut self) {
         let u = ui::ui_scale();
         let sw = screen_width();
+        let sh = screen_height();
+
         // Title.
         let title = "LOYAL DEFENDER";
-        let size = (54.0 * u) as u16;
+        let size = ((48.0 * u).min(sw * 0.085)) as u16;
         let dims = measure_text(title, Some(&self.assets.font), size, 1.0);
-        let ty = screen_height() * 0.20;
+        let ty = sh * 0.21;
         // Gold glow behind the title.
         glow_screen(
             &self.assets,
             sw / 2.0,
             ty - size as f32 * 0.35,
-            dims.width * 1.5,
+            dims.width * 1.4,
             Color::new(theme::GOLD.r, theme::GOLD.g, theme::GOLD.b, 0.35),
         );
         ui::draw_text_outlined(
@@ -603,55 +751,72 @@ impl App {
             &self.assets,
             "AN ENHANCED REBUILD OF AIR ATTACK",
             sw / 2.0,
-            ty + 22.0 * u,
+            ty + 20.0 * u,
             (11.0 * u) as u16,
             theme::STEEL,
         );
 
-        // Decorative gun standing on the menu terrain.
+        // Decorative gun standing on the live menu terrain (mapped through WorldView).
+        let (_, view) = world_view(
+            self.state.width as f32,
+            self.state.height as f32,
+            Vec2::ZERO,
+        );
         let scale = self.state.scale;
         let gx = self.state.width as f32 / 2.0;
         let gy = self
             .state
             .terrain
             .ground_below(self.state.width / 2, self.state.height / 3);
+        let s_pos = view.to_screen(gx - 9.0 * scale, gy as f32 - 39.0 * scale);
         sprite_screen(
             &self.assets,
             "soldier11.png",
-            gx - 9.0 * scale,
-            gy as f32 - 39.0 * scale,
-            18.0 * scale,
-            39.0 * scale,
+            s_pos.x,
+            s_pos.y,
+            18.0 * scale * view.scale,
+            39.0 * scale * view.scale,
             false,
             0.0,
             WHITE,
         );
+        let l_pos = view.to_screen(gx - 7.0 * scale, gy as f32 - 52.0 * scale);
         sprite_screen(
             &self.assets,
             "rocketlauncher.png",
-            gx - 7.0 * scale,
-            gy as f32 - 52.0 * scale,
-            14.0 * scale,
-            38.0 * scale,
+            l_pos.x,
+            l_pos.y,
+            14.0 * scale * view.scale,
+            38.0 * scale * view.scale,
             false,
             0.0,
             WHITE,
         );
 
-        // Menu buttons.
-        let mut names: Vec<&'static str> = vec![
-            "button_play.png",
-            "button_highscores.png",
-            "button_controls.png",
-            "button_settings.png",
+        // Menu buttons in a horizontal row clear of header & terrain.
+        let mut items: Vec<(&'static str, &'static str)> = vec![
+            ("button_play.png", "PLAY"),
+            ("button_highscores.png", "SCORES"),
+            ("button_controls.png", "CONTROLS"),
+            ("button_settings.png", "SETTINGS"),
         ];
         if !cfg!(target_os = "android") {
-            names.push("button_exit.png");
+            items.push(("button_exit.png", "EXIT"));
         }
-        let buttons = self.button_column(&names);
+        let buttons = self.button_row(&items, sh * 0.50);
+        let label_sz = (10.0 * u).max(8.0) as u16;
         for (i, b) in buttons.iter().enumerate() {
             self.hover(i + 1, b.hovered());
-            if b.draw(&self.assets) {
+            let clicked = b.draw(&self.assets);
+            ui::draw_text_outlined_centered(
+                &self.assets,
+                items[i].1,
+                b.cx,
+                b.cy + b.size / 2.0 + 16.0 * u,
+                label_sz,
+                theme::GOLD_SOFT,
+            );
+            if clicked {
                 self.sfx("mouseclick");
                 match i {
                     0 => {
@@ -669,26 +834,46 @@ impl App {
 
     fn screen_difficulty(&mut self) {
         ui::draw_dim();
-        let names = [
-            "button_bottomless.png",
-            "button_easy.png",
-            "button_hard.png",
-            "button_terrain.png",
-            "button_prev.png",
-        ];
-        let buttons = self.button_column(&names);
         let u = ui::ui_scale();
-        ui::text_plain_centered(
+        let sw = screen_width();
+        let sh = screen_height();
+        let items: [(&'static str, &'static str); 5] = [
+            ("button_bottomless.png", "CLASSIC"),
+            ("button_easy.png", "EASY"),
+            ("button_hard.png", "HARD"),
+            ("button_terrain.png", "TERRAIN"),
+            ("button_prev.png", "BACK"),
+        ];
+        ui::draw_text_outlined_centered(
             &self.assets,
             "SELECT DIFFICULTY",
-            screen_width() / 2.0,
-            screen_height() * 0.10,
-            (20.0 * u) as u16,
+            sw / 2.0,
+            sh * 0.22,
+            (22.0 * u) as u16,
             theme::GOLD,
         );
+        ui::text_plain_centered(
+            &self.assets,
+            "CLASSIC: NO WATER  |  EASY / HARD: RISING SEA",
+            sw / 2.0,
+            sh * 0.22 + 22.0 * u,
+            (10.0 * u).max(8.0) as u16,
+            theme::STEEL,
+        );
+        let buttons = self.button_row(&items, sh * 0.52);
+        let label_sz = (10.0 * u).max(8.0) as u16;
         for (i, b) in buttons.iter().enumerate() {
             self.hover(10 + i, b.hovered());
-            if b.draw(&self.assets) {
+            let clicked = b.draw(&self.assets);
+            ui::draw_text_outlined_centered(
+                &self.assets,
+                items[i].1,
+                b.cx,
+                b.cy + b.size / 2.0 + 16.0 * u,
+                label_sz,
+                theme::GOLD_SOFT,
+            );
+            if clicked {
                 self.sfx("mouseclick");
                 match i {
                     0 => self.start(Difficulty::Classic),
@@ -712,11 +897,14 @@ impl App {
     fn screen_settings(&mut self) {
         ui::draw_dim();
         let u = ui::ui_scale();
-        let panel_w = 520.0 * u;
-        let panel_h = 300.0 * u;
+        let sw = screen_width();
+        let sh = screen_height();
+        let panel_w = (500.0 * u).min(sw * 0.84);
+        let panel_h = (290.0 * u).min(sh * 0.84);
+        let su = (panel_h / 290.0).min(panel_w / 500.0);
         let rect = Rect::new(
-            screen_width() / 2.0 - panel_w / 2.0,
-            screen_height() / 2.0 - panel_h / 2.0,
+            sw / 2.0 - panel_w / 2.0,
+            sh / 2.0 - panel_h / 2.0,
             panel_w,
             panel_h,
         );
@@ -724,14 +912,15 @@ impl App {
         ui::text_plain_centered(
             &self.assets,
             "SETTINGS",
-            screen_width() / 2.0,
-            rect.y + 30.0 * u,
-            (22.0 * u) as u16,
+            sw / 2.0,
+            rect.y + 30.0 * su,
+            (22.0 * su).max(12.0) as u16,
             theme::GOLD,
         );
 
-        let row_x = rect.x + 36.0 * u;
-        let mut y = rect.y + 56.0 * u;
+        let row_x = rect.x + 34.0 * su;
+        let slider_w = panel_w - 68.0 * su;
+        let mut y = rect.y + 52.0 * su;
         let mut drag_value = None;
         for (i, (label, key)) in [
             ("MASTER VOLUME", VolumeChannel::Master),
@@ -751,9 +940,9 @@ impl App {
                 label,
                 row_x,
                 y,
-                320.0 * u,
+                slider_w,
                 value,
-                (13.0 * u) as u16,
+                (13.0 * su).max(9.0) as u16,
             );
             if v.is_some() {
                 self.hover(20 + i, true);
@@ -761,7 +950,7 @@ impl App {
             if let Some(v) = v {
                 drag_value = Some((i, v));
             }
-            y += 62.0 * u;
+            y += 60.0 * su;
         }
         if let Some((i, v)) = drag_value {
             self.slider_drag = Some(i);
@@ -779,9 +968,9 @@ impl App {
             &self.assets,
             "PARTICLES",
             row_x,
-            y + 4.0 * u,
+            y + 4.0 * su,
             self.save.settings.particles,
-            (13.0 * u) as u16,
+            (13.0 * su).max(9.0) as u16,
         ) {
             self.save.settings.particles = new_particles;
             self.fx.enabled = new_particles;
@@ -789,18 +978,13 @@ impl App {
             self.save.save();
         }
 
-        // Music volume changes apply on the next track start; stop now so the
-        // slider feels responsive.
-        if self.slider_drag == Some(1) && self.save.settings.music == 0 {
-            self.audio.stop_music(&self.assets);
-        }
-
         // Back button.
+        let btn_s = (56.0 * u).min(sh * 0.16);
         let back = ui::Button::new(
             "button_prev.png",
-            screen_width() - 50.0 * u,
-            screen_height() - 50.0 * u,
-            62.0 * u,
+            sw - btn_s * 0.72,
+            sh - btn_s * 0.72,
+            btn_s,
         );
         self.hover(30, back.hovered());
         if back.draw(&self.assets) {
@@ -813,51 +997,53 @@ impl App {
     fn screen_help(&mut self, page: usize) {
         ui::draw_dim();
         let u = ui::ui_scale();
-        let pages: [( &str, &str, &str, &str); 5] = [
+        let sw = screen_width();
+        let sh = screen_height();
+        let pages: [(&str, &str, &str); 5] = [
             (
-                "move.jpg",
+                "move.png",
                 "WALKING",
-                "HOLD ON THE GROUND TO WALK TOWARD YOUR FINGER.\nDESKTOP: A / D OR ARROW KEYS.",
-                "",
+                "HOLD ON THE GROUND TO WALK\nTOWARD YOUR FINGER.\nDESKTOP: A / D OR ARROWS.",
             ),
             (
-                "jump.jpg",
+                "jump.png",
                 "JUMPING",
-                "SWIPE UP TO JUMP. JUMP AGAIN IN MID-AIR.\nMULTI-JUMP BOOTS ALLOW UNLIMITED JUMPS.\nDESKTOP: W / UP / SPACE.",
-                "",
+                "SWIPE UP TO JUMP. SWIPE\nAGAIN IN MID-AIR.\nBOOTS GIVE UNLIMITED JUMPS.\nDESKTOP: W / UP / SPACE.",
             ),
             (
-                "fire.jpg",
+                "fire.png",
                 "SHOOTING",
-                "TAP ANYWHERE TO FIRE A ROCKET AT THAT POINT.\nONE ROCKET IN THE AIR AT A TIME.\nARMOR PIERCING ROCKETS FLY THROUGH EVERYTHING.",
-                "",
+                "TAP ANYWHERE TO FIRE A\nROCKET AT THAT POINT.\n1 ROCKET IN AIR AT A TIME.\nPIERCING ROCKETS FLY THROUGH.",
             ),
             (
-                "dig.jpg",
+                "dig.png",
                 "DIGGING",
-                "TOUCH AND HOLD THE GUN, THEN DRAG TO DIG A TUNNEL.\nKEEP THE CURSOR NEAR THE GUN.\nDESKTOP: HOLD S AND STEER WITH A / D.",
-                "",
+                "HOLD ON THE GUN, THEN DRAG\nTO DIG A TRENCH NEARBY.\nDESKTOP: HOLD S + A / D.",
             ),
             (
                 "background.png",
                 "HINTS",
-                "CAPTURE WOUNDED PILOTS FOR EXTRA LIVES.\nGAS CARRIERS KILL ON TOUCH - SHOOT THEM.\nSHOOT DOWN THE HIGH ALTITUDE BOMBER.\nDISARMED WARHEADS TRADE FOR SUPPLY CRATES.",
-                "",
+                "CAPTURE PILOTS FOR +1 LIFE.\nGAS CARRIERS KILL ON TOUCH.\nSHOOT THE SUPPLY PLANE.\nGRAB DISARMED WARHEADS.",
             ),
         ];
-        let (img, title, body, _) = pages[page.min(4)];
+        let (img, title, body) = pages[page.min(4)];
 
-        // Image scaled into the left half.
+        // Prev / next / ok buttons dimensions (reserved at bottom).
+        let size = (54.0 * u).min(sh * 0.16);
+        let btn_y = sh - size / 2.0 - 12.0 * u;
+        let content_h = (btn_y - size / 2.0 - 16.0 * u).max(120.0);
+
+        // Image scaled into the left half cleanly above bottom buttons.
         let tex = self.assets.t(img);
-        let max_w = screen_width() * 0.46;
-        let max_h = screen_height() * 0.70;
+        let max_w = sw * 0.42;
+        let max_h = content_h * 0.86;
         let iw = tex.width();
         let ih = tex.height();
         let fit = (max_w / iw).min(max_h / ih);
         let dw = iw * fit;
         let dh = ih * fit;
-        let ix = screen_width() * 0.06;
-        let iy = screen_height() / 2.0 - dh / 2.0;
+        let ix = sw * 0.05;
+        let iy = (content_h - dh) / 2.0 + 10.0 * u;
         draw_texture_ex(
             &tex,
             ix,
@@ -871,35 +1057,28 @@ impl App {
         draw_rectangle_lines(ix, iy, dw, dh, 2.0, theme::PANEL_EDGE);
 
         // Title + body text on the right.
-        let tx = screen_width() * 0.58;
+        let tx = sw * 0.52;
+        let right_w = sw * 0.44;
         ui::text_plain_centered(
             &self.assets,
             title,
-            tx + (screen_width() * 0.36) / 2.0,
-            screen_height() * 0.22,
-            (26.0 * u) as u16,
+            tx + right_w / 2.0,
+            sh * 0.18,
+            (24.0 * u).max(14.0) as u16,
             theme::GOLD,
         );
-        let mut by = screen_height() * 0.34;
+        let body_sz = (11.0 * u).max(9.0) as u16;
+        let mut ty = sh * 0.30;
         for line in body.lines() {
-            ui::text_plain(
-                &self.assets,
-                line,
-                tx,
-                by,
-                (12.0 * u) as u16,
-                theme::GOLD_SOFT,
-            );
-            by += 22.0 * u;
+            ui::text_plain(&self.assets, line, tx, ty, body_sz, theme::GOLD_SOFT);
+            ty += 22.0 * u;
         }
 
         // Prev / next / ok buttons.
-        let size = 62.0 * u;
-        let by = screen_height() - size / 2.0 - 20.0 * u;
-        let cx = screen_width() / 2.0;
-        let prev = ui::Button::new("button_prev_controls.png", cx - size * 1.2, by, size);
-        let ok = ui::Button::new("button_ok_controls.png", cx, by, size);
-        let next = ui::Button::new("button_next_controls.png", cx + size * 1.2, by, size);
+        let cx = sw / 2.0;
+        let prev = ui::Button::new("button_prev_controls.png", cx - size * 1.3, btn_y, size);
+        let ok = ui::Button::new("button_ok_controls.png", cx, btn_y, size);
+        let next = ui::Button::new("button_next_controls.png", cx + size * 1.3, btn_y, size);
         self.hover(40, prev.hovered());
         self.hover(41, ok.hovered());
         self.hover(42, next.hovered());
@@ -920,12 +1099,14 @@ impl App {
     fn screen_highscores(&mut self) {
         ui::draw_dim();
         let u = ui::ui_scale();
+        let sw = screen_width();
+        let sh = screen_height();
         ui::text_plain_centered(
             &self.assets,
             "HIGHSCORES",
-            screen_width() / 2.0,
-            screen_height() * 0.14,
-            (26.0 * u) as u16,
+            sw / 2.0,
+            sh * 0.12,
+            (24.0 * u).max(14.0) as u16,
             theme::GOLD,
         );
         let rows = &self.save.scores;
@@ -933,24 +1114,26 @@ impl App {
             ui::text_plain_centered(
                 &self.assets,
                 "NO SCORES YET.",
-                screen_width() / 2.0,
-                screen_height() / 2.0 - 10.0 * u,
+                sw / 2.0,
+                sh / 2.0 - 10.0 * u,
                 (14.0 * u) as u16,
                 theme::STEEL,
             );
             ui::text_plain_centered(
                 &self.assets,
                 "DEFEND THE VALLEY!",
-                screen_width() / 2.0,
-                screen_height() / 2.0 + 14.0 * u,
+                sw / 2.0,
+                sh / 2.0 + 14.0 * u,
                 (14.0 * u) as u16,
                 theme::STEEL,
             );
         } else {
-            let col_name = screen_width() * 0.30;
-            let col_diff = screen_width() * 0.58;
-            let col_score = screen_width() * 0.74;
-            let mut y = screen_height() * 0.24;
+            let col_name = sw * 0.28;
+            let col_diff = sw * 0.56;
+            let col_score = sw * 0.74;
+            let step = ((sh * 0.72) / 10.0).min(26.0 * u);
+            let font_sz = (12.0 * u).max(9.0) as u16;
+            let mut y = sh * 0.22;
             for (i, row) in rows.iter().enumerate() {
                 let col = if i == 0 {
                     theme::GOLD
@@ -960,18 +1143,18 @@ impl App {
                 ui::text_plain(
                     &self.assets,
                     &format!("#{}", i + 1),
-                    screen_width() * 0.18,
+                    sw * 0.16,
                     y,
-                    (13.0 * u) as u16,
+                    font_sz,
                     theme::STEEL,
                 );
-                ui::text_plain(&self.assets, &row.name, col_name, y, (13.0 * u) as u16, col);
+                ui::text_plain(&self.assets, &row.name, col_name, y, font_sz, col);
                 ui::text_plain(
                     &self.assets,
                     &row.difficulty,
                     col_diff,
                     y,
-                    (13.0 * u) as u16,
+                    font_sz,
                     theme::STEEL,
                 );
                 ui::text_plain(
@@ -979,17 +1162,18 @@ impl App {
                     &row.score.to_string(),
                     col_score,
                     y,
-                    (13.0 * u) as u16,
+                    font_sz,
                     col,
                 );
-                y += 26.0 * u;
+                y += step;
             }
         }
+        let btn_s = (56.0 * u).min(sh * 0.16);
         let back = ui::Button::new(
             "button_prev.png",
-            screen_width() - 50.0 * u,
-            screen_height() - 50.0 * u,
-            62.0 * u,
+            sw - btn_s * 0.72,
+            sh - btn_s * 0.72,
+            btn_s,
         );
         self.hover(50, back.hovered());
         if back.draw(&self.assets) {
@@ -1087,10 +1271,9 @@ impl App {
             );
         }
 
-        // Pause button (top-left corner, clear of the score? use right side
-        // below lives).
-        let pb = ui::pause_button(&self.assets, sw - 26.0 * u, sh - 26.0 * u, 36.0 * u);
-        self.hover(60, pb);
+        // Pause button (bottom-right corner, excluded from tap-fire).
+        let (pcx, pcy, psize) = Self::pause_button_layout();
+        let pb = ui::pause_button(&self.assets, pcx, pcy, psize);
         if pb {
             self.sfx("mouseclick");
             self.paused = true;
@@ -1100,38 +1283,40 @@ impl App {
         // Pause overlay.
         if self.paused {
             ui::draw_dim();
-            let pw = 380.0 * u;
-            let ph = 220.0 * u;
+            let pw = (380.0 * u).min(sw * 0.86);
+            let ph = (220.0 * u).min(sh * 0.82);
+            let su = (ph / 220.0).min(pw / 380.0);
             let rect = Rect::new(sw / 2.0 - pw / 2.0, sh / 2.0 - ph / 2.0, pw, ph);
             ui::draw_panel(rect);
             ui::text_plain_centered(
                 &self.assets,
                 "PAUSED",
                 sw / 2.0,
-                rect.y + 44.0 * u,
-                (24.0 * u) as u16,
+                rect.y + 44.0 * su,
+                (24.0 * su).max(14.0) as u16,
                 theme::GOLD,
             );
             let resume = ui::TextButton::new(
                 "RESUME",
                 sw / 2.0,
-                rect.y + 90.0 * u,
-                220.0 * u,
-                44.0 * u,
-                (16.0 * u) as u16,
+                rect.y + 92.0 * su,
+                220.0 * su,
+                44.0 * su,
+                (16.0 * su).max(11.0) as u16,
             );
             self.hover(61, resume.hovered());
             if resume.draw(&self.assets) {
                 self.sfx("mouseclick");
                 self.paused = false;
+                self.input.reset();
             }
             let quit = ui::TextButton::new(
                 "QUIT TO MENU",
                 sw / 2.0,
-                rect.y + 150.0 * u,
-                220.0 * u,
-                44.0 * u,
-                (16.0 * u) as u16,
+                rect.y + 154.0 * su,
+                220.0 * su,
+                44.0 * su,
+                (16.0 * su).max(11.0) as u16,
             );
             self.hover(62, quit.hovered());
             if quit.draw(&self.assets) {
@@ -1140,6 +1325,7 @@ impl App {
             }
             if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::P) {
                 self.paused = false;
+                self.input.reset();
                 self.sfx("mouseclick");
             }
         }
@@ -1155,16 +1341,17 @@ impl App {
             // ----- Name entry for a new record (taken out to appease borrows) -----
             let mut ne = self.name_entry.take().unwrap();
             let mut confirmed = false;
-            let pw = 560.0 * u;
-            let ph = 380.0 * u;
+            let pw = (560.0 * u).min(sw * 0.92);
+            let ph = (370.0 * u).min(sh * 0.92);
+            let su = (ph / 370.0).min(pw / 560.0);
             let rect = Rect::new(sw / 2.0 - pw / 2.0, sh / 2.0 - ph / 2.0, pw, ph);
             ui::draw_panel(rect);
-            let star = 44.0 * u;
+            let star = 42.0 * su;
             sprite_screen(
                 &self.assets,
                 "star_big_on.png",
                 sw / 2.0 - star / 2.0,
-                rect.y + 18.0 * u,
+                rect.y + 14.0 * su,
                 star,
                 star,
                 false,
@@ -1175,24 +1362,24 @@ impl App {
                 &self.assets,
                 "NEW RECORD!",
                 sw / 2.0,
-                rect.y + 84.0 * u,
-                (22.0 * u) as u16,
+                rect.y + 78.0 * su,
+                (22.0 * su).max(12.0) as u16,
                 theme::GOLD,
             );
             ui::text_plain_centered(
                 &self.assets,
                 "CHOOSE YOUR NAME FOR THE HIGHSCORE:",
                 sw / 2.0,
-                rect.y + 112.0 * u,
-                (11.0 * u) as u16,
+                rect.y + 104.0 * su,
+                (11.0 * su).max(8.0) as u16,
                 theme::STEEL,
             );
             ui::text_plain_centered(
                 &self.assets,
                 &format!("> {} _", ne.draft),
                 sw / 2.0,
-                rect.y + 140.0 * u,
-                (16.0 * u) as u16,
+                rect.y + 132.0 * su,
+                (16.0 * su).max(10.0) as u16,
                 theme::GOLD_SOFT,
             );
 
@@ -1208,21 +1395,21 @@ impl App {
 
             // On-screen letter grid (touch friendly).
             let rows = ["ABCDEFGHIJ", "KLMNOPQRST", "UVWXYZ0123"];
-            let mut gy = rect.y + 158.0 * u;
+            let mut gy = rect.y + 148.0 * su;
             for row in rows {
                 let n = row.len() as f32;
-                let bw = 42.0 * u;
-                let gap = 6.0 * u;
+                let bw = 42.0 * su;
+                let gap = 6.0 * su;
                 let total = n * bw + (n - 1.0) * gap;
                 let mut x = sw / 2.0 - total / 2.0;
                 for c in row.chars() {
                     let b = ui::TextButton::new(
                         c.to_string(),
                         x + bw / 2.0,
-                        gy + 14.0 * u,
+                        gy + 14.0 * su,
                         bw,
-                        28.0 * u,
-                        (12.0 * u) as u16,
+                        28.0 * su,
+                        (12.0 * su).max(8.0) as u16,
                     );
                     if b.draw(&self.assets) && ne.draft.len() < 12 {
                         ne.draft.push(c);
@@ -1230,33 +1417,33 @@ impl App {
                     }
                     x += bw + gap;
                 }
-                gy += 34.0 * u;
+                gy += 34.0 * su;
             }
             // Space / Del / OK.
-            let oy = gy + 8.0 * u;
+            let oy = gy + 8.0 * su;
             let space = ui::TextButton::new(
                 "SPACE",
-                sw / 2.0 - 150.0 * u,
-                oy + 16.0 * u,
-                90.0 * u,
-                32.0 * u,
-                (11.0 * u) as u16,
+                sw / 2.0 - 150.0 * su,
+                oy + 16.0 * su,
+                96.0 * su,
+                32.0 * su,
+                (11.0 * su).max(8.0) as u16,
             );
             let del = ui::TextButton::new(
                 "DEL",
                 sw / 2.0,
-                oy + 16.0 * u,
-                90.0 * u,
-                32.0 * u,
-                (11.0 * u) as u16,
+                oy + 16.0 * su,
+                96.0 * su,
+                32.0 * su,
+                (11.0 * su).max(8.0) as u16,
             );
             let ok = ui::TextButton::new(
                 "OK",
-                sw / 2.0 + 150.0 * u,
-                oy + 16.0 * u,
-                90.0 * u,
-                32.0 * u,
-                (11.0 * u) as u16,
+                sw / 2.0 + 150.0 * su,
+                oy + 16.0 * su,
+                96.0 * su,
+                32.0 * su,
+                (11.0 * su).max(8.0) as u16,
             );
             self.hover(70, space.hovered());
             self.hover(71, del.hovered());
@@ -1300,16 +1487,17 @@ impl App {
 
         // ----- Score dialog (spec §4.8) -----
         let score = self.state.score();
-        let pw = 520.0 * u;
-        let ph = 320.0 * u;
+        let pw = (520.0 * u).min(sw * 0.90);
+        let ph = (310.0 * u).min(sh * 0.88);
+        let su = (ph / 310.0).min(pw / 520.0);
         let rect = Rect::new(sw / 2.0 - pw / 2.0, sh / 2.0 - ph / 2.0, pw, ph);
         ui::draw_panel(rect);
-        let star = 44.0 * u;
+        let star = 42.0 * su;
         sprite_screen(
             &self.assets,
             "star_big_on.png",
             sw / 2.0 - star / 2.0,
-            rect.y + 18.0 * u,
+            rect.y + 16.0 * su,
             star,
             star,
             false,
@@ -1320,16 +1508,16 @@ impl App {
             &self.assets,
             "GAME OVER",
             sw / 2.0,
-            rect.y + 86.0 * u,
-            (24.0 * u) as u16,
+            rect.y + 82.0 * su,
+            (24.0 * su).max(14.0) as u16,
             theme::ALERT,
         );
         ui::text_plain_centered(
             &self.assets,
             &format!("YOUR SCORE: {score} (WAVES)"),
             sw / 2.0,
-            rect.y + 122.0 * u,
-            (15.0 * u) as u16,
+            rect.y + 116.0 * su,
+            (15.0 * su).max(10.0) as u16,
             theme::GOLD_SOFT,
         );
         ui::text_plain_centered(
@@ -1339,8 +1527,8 @@ impl App {
                 loyal_defender_core::rank_name(score).to_uppercase()
             ),
             sw / 2.0,
-            rect.y + 150.0 * u,
-            (13.0 * u) as u16,
+            rect.y + 144.0 * su,
+            (13.0 * su).max(9.0) as u16,
             theme::GOLD,
         );
         let next_line = match loyal_defender_core::scoring::waves_to_next_rank(score) {
@@ -1355,8 +1543,8 @@ impl App {
             &self.assets,
             &next_line,
             sw / 2.0,
-            rect.y + 172.0 * u,
-            (11.0 * u) as u16,
+            rect.y + 168.0 * su,
+            (11.0 * su).max(8.0) as u16,
             theme::STEEL,
         );
         if let Some(rank) = self.new_record_rank {
@@ -1364,27 +1552,27 @@ impl App {
                 &self.assets,
                 &format!("NEW RECORD - RANK #{}", rank + 1),
                 sw / 2.0,
-                rect.y + 196.0 * u,
-                (12.0 * u) as u16,
+                rect.y + 194.0 * su,
+                (12.0 * su).max(9.0) as u16,
                 theme::GOLD,
             );
         }
 
         let retry = ui::TextButton::new(
             "PLAY AGAIN",
-            sw / 2.0 - 120.0 * u,
-            rect.y + 254.0 * u,
-            210.0 * u,
-            44.0 * u,
-            (15.0 * u) as u16,
+            sw / 2.0 - 118.0 * su,
+            rect.y + 252.0 * su,
+            204.0 * su,
+            44.0 * su,
+            (15.0 * su).max(10.0) as u16,
         );
         let menu = ui::TextButton::new(
             "MENU",
-            sw / 2.0 + 120.0 * u,
-            rect.y + 254.0 * u,
-            210.0 * u,
-            44.0 * u,
-            (15.0 * u) as u16,
+            sw / 2.0 + 118.0 * su,
+            rect.y + 252.0 * su,
+            204.0 * su,
+            44.0 * su,
+            (15.0 * su).max(10.0) as u16,
         );
         self.hover(80, retry.hovered());
         self.hover(81, menu.hovered());
@@ -1467,9 +1655,14 @@ fn glow_screen(assets: &Assets, cx: f32, cy: f32, size: f32, color: Color) {
 /// Run the app (called from the binary's macroquad main).
 pub async fn run() {
     set_pc_assets_folder("assets");
-    let mut app = App::new().await;
+    let assets = Assets::load().await;
+    let mut app = App::new(assets);
     let vol = app.vol(VolumeChannel::Music);
-    app.audio.set_music(&app.assets, MusicSlot::Menu, vol);
+    // Menu theme on entering the menu — this decodes the loop lazily here
+    // (first use of the Menu slot); the game loop decodes on match start.
+    app.audio
+        .set_music(&mut app.assets, MusicSlot::Menu, vol)
+        .await;
     loop {
         app.frame(get_frame_time()).await;
         next_frame().await;

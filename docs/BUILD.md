@@ -30,14 +30,14 @@ a matching NDK/SDK.
 `workflow_dispatch`:
 
 1. **Checkout + toolchain**
-   - JDK 21 (Temurin), Rust stable + targets
-     `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`
-   - Android SDK + NDK r27 (`27.3.13750724`) come **preinstalled** on
-     `ubuntu-latest` runners (`ANDROID_HOME=/usr/local/lib/android/sdk`,
-     `ANDROID_NDK_HOME` set by the runner image; the workflow exports it as
-     `NDK_HOME` for the packaging tool). Build-tools 37.0.0 (aapt2, d8,
-     zipalign, apksigner) and platform `android-35` are preinstalled; nothing
-     extra is installed.
+   - JDK 21 (Temurin), Rust stable + all 4 Android targets
+     `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`,
+     `i686-linux-android`
+   - 64-bit Android targets pass `-C link-arg=-z -C link-arg=max-page-size=16384`
+     for Android 15/16 16 KB page-size compatibility.
+   - `libasound2-dev` + `pkg-config` are installed on Ubuntu for desktop audio
+     compilation (`macroquad` `audio` feature).
+   - Android SDK + NDK come **preinstalled** on `ubuntu-latest` runners.
    - `cargo install --git https://github.com/not-fl3/cargo-quad-apk` (pinned
      commit) with [Swatinem/rust-cache@v2](https://github.com/Swatinem/rust-cache)
      caching; the installed binary is additionally cached via `actions/cache`.
@@ -47,18 +47,43 @@ a matching NDK/SDK.
 3. **Asset preparation** (`scripts/prepare_assets.sh`, see below) — WAV→OGG
    conversion and icon mipmaps into the staging locations the packager reads.
 
-4. **Packaging** — `cargo quad-apk build -p loyal-defender --release --nosign`
-   produces a single universal, aligned, unsigned APK containing all three
-   ABIs, configured via `[package.metadata.android]` in `game/Cargo.toml`
-   (see [APP_PACKAGING_NOTES.md](APP_PACKAGING_NOTES.md)).
+4. **Packaging** — `cargo quad-apk build --package loyaldefender --release --nosign`
+   produces a single universal APK containing all four ABIs with
+   `libloyaldefender.so`, configured via `[package.metadata.android]` in
+   `game/Cargo.toml` (see [APP_PACKAGING_NOTES.md](APP_PACKAGING_NOTES.md)).
 
-5. **Signing** — `apksigner sign` (from the SDK build-tools) signs the APK
-   with the committed public keystore
-   (`branding/loyal-defender.keystore`, properties read from
-   `branding/keystore.properties`), then `apksigner verify` confirms the
-   signature. No GitHub secrets are involved.
+5. **Re-dex, align, sign & verify** — CI re-dexes the compiled Java glue with
+   `d8 --no-desugaring --min-api 21` (producing DEX 035 compatible with Android
+   5.0–16 instead of cargo-quad-apk's hardcoded API 26), re-runs `zipalign`,
+   signs with `apksigner sign --min-sdk-version 21` using the committed public
+   keystore (`branding/loyal-defender.keystore`), and runs an automated APK
+   integrity check (manifest, `exported=true`, `extractNativeLibs=true`, all 4
+   ABIs `libloyaldefender.so`, 16 KB ELF LOAD alignment, DEX 035, 82 PNGs / 32
+   OGGs).
 
-6. **Outputs** —
+6. **Emulator smoke-test matrix** — the signed APK boots on three emulators
+   (reactivecircus/android-emulator-runner@v2, KVM udev rule for hardware
+   acceleration, `fail-fast: false` so every leg always runs):
+
+   | API | Image                | Purpose                                        |
+   | --- | -------------------- | ---------------------------------------------- |
+   | 22  | default, x86         | minSdk floor (DEX 035, extractNativeLibs path) |
+   | 28  | default, x86_64      | long-lived baseline leg                        |
+   | 34  | google_apis, x86_64  | modern target-SDK behavior (insets, gestures)  |
+
+   `scripts/android_smoke_test.sh` drives the real UI on each leg: Welcome →
+   SETTINGS → toggle PARTICLES → Back → PLAY → EASY → fire a rocket. After
+   every scripted tap it screenshots the device and asserts the screen actually
+   changed (ImageMagick `compare -metric AE` with a fuzz margin vs the previous
+   frame), re-derives tap coordinates from the app's own layout math, asserts
+   the persisted `save.json` via `adb root` (emulator images only — the release
+   APK is not debuggable), and scans logcat once at exit for
+   `FATAL EXCEPTION | UnsatisfiedLinkError | SIGSEGV | SIGABRT | panicked at | EGL_BAD`.
+   Artifact upload happens inside the build job and does not depend on the
+   emulator legs; publishing a GitHub Release on `v*` tags requires all three
+   legs green.
+
+7. **Outputs** —
    `Loyal-Defender-v{VERSION_NAME}.apk` and
    `Loyal-Defender-source-v{VERSION_NAME}.zip` (a `git archive` of HEAD —
    tracked files only, so CI-generated `.ogg` files, mipmaps and build
@@ -90,6 +115,35 @@ We evaluated, in order:
 The tool signs only with an auto-generated *debug* keystore, so CI builds with
 `--nosign` and signs the aligned APK afterwards with `apksigner` using the
 committed public release keystore (next section).
+
+### Java glue injection (Back button, notch padding)
+
+`game/quad.toml` registers `game/android/main_activity_inject.java`, which
+cargo-quad-apk splices into miniquad's `MainActivity.java` before javac
+(mechanism + slot names verified from the pinned commit's
+`src/ops/build/preprocessor.rs` and `src/ops/build/util.rs`; see
+[APP_PACKAGING_NOTES.md](APP_PACKAGING_NOTES.md)). Two behaviors come from it:
+
+- **Back button never exits the app.** miniquad's default `onBackPressed`
+  calls `super.onBackPressed()`, which finishes the activity mid-match. The
+  injected `dispatchKeyEvent` override intercepts `KEYCODE_BACK`, forwards it
+  to the game surface (miniquad maps it to `KeyCode::Back`), and consumes it;
+  Rust pauses/navigates on Back exactly like the pause key.
+- **Display-cutout padding.** miniquad's ResizingLayout pads only system-bar
+  insets; the injection also pads `WindowInsets.Type.displayCutout()` (API 30+)
+  / `getDisplayCutout()` (API 28–29) so the HUD/title never sit under the
+  notch on 19.5:9 phones.
+
+### Device caveats
+
+- **Split-screen**: entering split-screen resizes the window without
+  restarting the activity (the packager hardcodes
+  `android:configChanges="orientation|keyboardHidden|screenSize"`); the world
+  re-adapts to the viewport drift — menus rebuild, an active match restarts
+  at the settled size. `smallestScreenSize` cannot be added to the activity
+  attributes (duplicate `configChanges` attribute = aapt2 error).
+- **Menus are pointer-only**: no D-pad/keyboard focus traversal yet; Android
+  TV remote navigation is future work. The Back key works everywhere.
 
 ## Version single source of truth
 
