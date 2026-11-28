@@ -78,17 +78,23 @@ fi
 # ---------------------------------------------------------------------------
 # Legacy launcher icon sizes (48dp base):
 #   mdpi 48, hdpi 72, xhdpi 96, xxhdpi 144, xxxhdpi 192
-# Adaptive icon foreground canvas (108dp):
+# Adaptive icon layers canvas (108dp):
 #   mdpi 108, hdpi 162, xhdpi 216, xxhdpi 324, xxxhdpi 432
 # The app artwork must sit inside the adaptive-icon "safe zone": the inner
 # ~66dp (61%) circle. We scale the source to 61% of the foreground canvas and
 # center it on a transparent background.
+# NOTE on the adaptive-icon background: cargo-quad-apk links the user res dir
+# with `aapt2 link -R` (overlay semantics). Overlay resource tables may only
+# OVERRIDE existing value resources, so defining a new <color> value resource
+# here makes aapt2 fail with "does not override an existing resource". File
+# resources (bitmaps) are allowed to be new in overlays, hence the background
+# is shipped as a solid-color PNG per density (mipmap-*/ic_launcher_background.png).
 DENSITIES=(mdpi hdpi xhdpi xxhdpi xxxhdpi)
 declare -A LEGACY_SIZE=( [mdpi]=48  [hdpi]=72  [xhdpi]=96  [xxhdpi]=144  [xxxhdpi]=192 )
 declare -A FOREGROUND_SIZE=( [mdpi]=108 [hdpi]=162 [xhdpi]=216 [xxhdpi]=324 [xxxhdpi]=432 )
 
 rm -rf "$RES_DIR"
-mkdir -p "$RES_DIR/values" "$RES_DIR/mipmap-anydpi-v26"
+mkdir -p "$RES_DIR/mipmap-anydpi-v26"
 
 for d in "${DENSITIES[@]}"; do
   mkdir -p "$RES_DIR/mipmap-$d"
@@ -105,23 +111,19 @@ for d in "${DENSITIES[@]}"; do
     -background none -gravity center -extent "${fg_canvas}x${fg_canvas}" \
     "$RES_DIR/mipmap-$d/ic_launcher_foreground.png"
 
+  # Adaptive icon background: flat dark blue matching the icon artwork,
+  # shipped as a solid-color bitmap (see NOTE above re: aapt2 overlays).
+  "$IMAGEMAGICK" -size "${fg_canvas}x${fg_canvas}" canvas:'#122050' \
+    "$RES_DIR/mipmap-$d/ic_launcher_background.png"
+
   log "generated mipmaps for $d"
 done
-
-# Adaptive icon background: flat dark blue matching the icon artwork.
-# Declared as a color resource (no bitmap needed).
-cat > "$RES_DIR/values/ic_launcher_background.xml" <<'XML'
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <color name="ic_launcher_background">#122050</color>
-</resources>
-XML
 
 # Adaptive icon descriptor (Android 8.0+ picks this automatically).
 cat > "$RES_DIR/mipmap-anydpi-v26/ic_launcher.xml" <<'XML'
 <?xml version="1.0" encoding="utf-8"?>
 <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-    <background android:drawable="@color/ic_launcher_background" />
+    <background android:drawable="@mipmap/ic_launcher_background" />
     <foreground android:drawable="@mipmap/ic_launcher_foreground" />
 </adaptive-icon>
 XML
