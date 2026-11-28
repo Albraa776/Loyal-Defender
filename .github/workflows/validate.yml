@@ -37,6 +37,21 @@ jobs:
       - name: cargo test (core parity suite included)
         run: cargo test --workspace
 
+      # Job outputs cannot use hashFiles (not available at job level), so the
+      # marker presence is detected here and forwarded as an output.
+      - name: Detect rust-anything gate marker
+        id: marker
+        run: |
+          if [ -f core/.rust-anything-gate-enabled ]; then
+            echo "gate_enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "gate_enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Marker file absent; rust-anything gate job will be skipped."
+          fi
+
+    outputs:
+      gate_enabled: ${{ steps.marker.outputs.gate_enabled }}
+
   rust-anything-gate:
     name: rust-anything gate (core)
     runs-on: ubuntu-latest
@@ -47,7 +62,7 @@ jobs:
     # marker file below. Until then this job is skipped and the authoritative
     # behavior gate remains the parity suite (cargo test) above.
     # See docs/BUILD.md ("rust-anything gate").
-    if: ${{ hashFiles('core/.rust-anything-gate-enabled') != '' }}
+    if: needs.rust.outputs.gate_enabled == 'true'
     steps:
       - uses: actions/checkout@v4
 
