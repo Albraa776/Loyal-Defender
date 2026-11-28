@@ -79,6 +79,10 @@ pub struct App {
     hover_slot: Option<usize>,
     /// Which slider row is currently accepting drags (master/music/sfx).
     slider_drag: Option<usize>,
+    /// Root-screen Back guard: armed by the first Back press on Welcome, so a
+    /// second press within the window exits (the on-screen Exit button is
+    /// desktop-only). A single stray Back never kills the app.
+    back_quit_armed: Option<std::time::Instant>,
 }
 
 fn now_seed() -> i64 {
@@ -133,6 +137,7 @@ impl App {
             new_record_rank: None,
             hover_slot: None,
             slider_drag: None,
+            back_quit_armed: None,
             assets,
             save,
             state,
@@ -297,6 +302,9 @@ impl App {
         }
 
         // Live input.
+        if !matches!(self.screen, Screen::Welcome) {
+            self.back_quit_armed = None;
+        }
         match self.screen {
             Screen::Playing if !self.paused => {
                 let gun = self.live_gun_center();
@@ -337,7 +345,8 @@ impl App {
         // Android/TV Back navigation (the Java glue intercepts KEYCODE_BACK
         // before it can finish the activity; see game/android/ and quad.toml).
         // Back is the pause key in-game and back navigation on sub-screens; on
-        // the Welcome screen it does nothing (never exits the app).
+        // the Welcome screen (the app root) a second press within the arm
+        // window exits — never a single stray press.
         if is_key_pressed(KeyCode::Back) {
             match self.screen {
                 // Playing: the pause/resume branch above already handled Back.
@@ -364,7 +373,15 @@ impl App {
                     self.sfx("mouseclick");
                     self.screen = Screen::Welcome;
                 }
-                Screen::Welcome => {}
+                Screen::Welcome => match self.back_quit_armed {
+                    Some(t) if t.elapsed().as_secs_f32() <= 2.5 => {
+                        std::process::exit(0);
+                    }
+                    _ => {
+                        self.back_quit_armed = Some(std::time::Instant::now());
+                        self.sfx("ui_hover");
+                    }
+                },
             }
         }
 
@@ -828,6 +845,21 @@ impl App {
                     3 => self.screen = Screen::Settings,
                     _ => std::process::exit(0),
                 }
+            }
+        }
+
+        // Root-screen Back hint (armed by the first Back press; see the
+        // Welcome arm in the Back handler).
+        if let Some(t) = self.back_quit_armed {
+            if t.elapsed().as_secs_f32() <= 2.5 {
+                ui::text_plain_centered(
+                    &self.assets,
+                    "PRESS BACK AGAIN TO EXIT",
+                    sw / 2.0,
+                    sh * 0.93,
+                    (10.0 * u).max(8.0) as u16,
+                    theme::GOLD_SOFT,
+                );
             }
         }
     }

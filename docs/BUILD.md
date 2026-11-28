@@ -124,11 +124,13 @@ cargo-quad-apk splices into miniquad's `MainActivity.java` before javac
 `src/ops/build/preprocessor.rs` and `src/ops/build/util.rs`; see
 [APP_PACKAGING_NOTES.md](APP_PACKAGING_NOTES.md)). Two behaviors come from it:
 
-- **Back button never exits the app.** miniquad's default `onBackPressed`
+- **Back button stays inside the game.** miniquad's default `onBackPressed`
   calls `super.onBackPressed()`, which finishes the activity mid-match. The
   injected `dispatchKeyEvent` override intercepts `KEYCODE_BACK`, forwards it
   to the game surface (miniquad maps it to `KeyCode::Back`), and consumes it;
-  Rust pauses/navigates on Back exactly like the pause key.
+  Rust pauses/navigates on Back exactly like the pause key. On the Welcome
+  screen a second Back within 2.5 s exits (first press arms with a hint) —
+  Android builds have no on-screen Exit button.
 - **Display-cutout padding.** miniquad's ResizingLayout pads only system-bar
   insets; the injection also pads `WindowInsets.Type.displayCutout()` (API 30+)
   / `getDisplayCutout()` (API 28–29) so the HUD/title never sit under the

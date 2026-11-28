@@ -14,7 +14,7 @@
 
 //% IMPORTS
 
-import android.graphics.Rect;
+import android.view.DisplayCutout;
 
 //% END
 
@@ -31,7 +31,8 @@ import android.graphics.Rect;
  * QuadNative.surfaceOnKeyDown/Up), which miniquad translates to
  * KeyCode::Back for the Rust event loop — and we consume the event so the
  * activity's default back handling never runs. The game pauses / navigates
- * on KeyCode::Back; it never exits via Back.
+ * on KeyCode::Back; a second Back on the app root (Welcome) within the arm
+ * window exits (see app.rs) — a single stray Back never exits.
  *
  * This is safe on every supported API level: the generated manifest does not
  * set android:enableOnBackInvokedCallback, so Android 13+ gesture navigation
@@ -93,12 +94,14 @@ if (Build.VERSION.SDK_INT >= 30) {
     cutoutRight = cutoutInsets.right;
     cutoutBottom = cutoutInsets.bottom;
 } else if (Build.VERSION.SDK_INT >= 28) {
-    Rect cutoutRect = insets.getDisplayCutout();
-    if (cutoutRect != null) {
-        cutoutLeft = cutoutRect.left;
-        cutoutTop = cutoutRect.top;
-        cutoutRight = cutoutRect.right;
-        cutoutBottom = cutoutRect.bottom;
+    // getDisplayCutout() returns a DisplayCutout, not a Rect; its safe insets
+    // are the same values that WindowInsets.Type.displayCutout() yields on 30+.
+    DisplayCutout cutout = insets.getDisplayCutout();
+    if (cutout != null) {
+        cutoutLeft = cutout.getSafeInsetLeft();
+        cutoutTop = cutout.getSafeInsetTop();
+        cutoutRight = cutout.getSafeInsetRight();
+        cutoutBottom = cutout.getSafeInsetBottom();
     }
 }
 
