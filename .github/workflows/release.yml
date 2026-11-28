@@ -235,15 +235,15 @@ jobs:
 
           # 1. Verify badging & manifest attributes
           BADGING="$("$AAPT2" dump badging "$APK")"
-          echo "$BADGING" | grep -q "package: name='io.github.albraa776.loyaldefender'" || { echo "::error::Wrong package name in badging"; echo "$BADGING" | head -n 20 | while IFS= read -r l; do echo "::error::$l"; done; exit 1; }
-          echo "$BADGING" | grep -q "sdkVersion:'21'" || { echo "::error::Missing sdkVersion:'21'"; echo "$BADGING" | head -n 20 | while IFS= read -r l; do echo "::error::$l"; done; exit 1; }
-          echo "$BADGING" | grep -q "targetSdkVersion:'35'" || { echo "::error::Missing targetSdkVersion:'35'"; echo "$BADGING" | head -n 20 | while IFS= read -r l; do echo "::error::$l"; done; exit 1; }
-          echo "$BADGING" | grep -Eq "uses-gl-es:'0x0*20000'" || { echo "::error::Missing uses-gl-es 2.0"; echo "$BADGING" | grep -i gl | while IFS= read -r l; do echo "::error::$l"; done; exit 1; }
+          echo "$BADGING" | grep -q "package: name='io.github.albraa776.loyaldefender'" || { echo "::error::Wrong package name in badging"; exit 1; }
+          echo "$BADGING" | grep -Eq "(minSdkVersion|sdkVersion):'21'" || { echo "::error::Missing minSdkVersion 21"; exit 1; }
+          echo "$BADGING" | grep -q "targetSdkVersion:'35'" || { echo "::error::Missing targetSdkVersion 35"; exit 1; }
+          echo "$BADGING" | grep -Eq "uses-gl-es:'0x0*20000'" || { echo "::error::Missing uses-gl-es 2.0 (got: $(echo "$BADGING" | grep -i gl | tr '\n' ' '))"; exit 1; }
           echo "$BADGING" | grep -q "launchable-activity:" || { echo "::error::Missing launchable-activity"; exit 1; }
 
           XMLTREE="$("$AAPT2" dump xmltree --file AndroidManifest.xml "$APK")"
-          echo "$XMLTREE" | grep -Eq "android:exported.*(=true|0xffffffff)" || { echo "::error::Missing android:exported=true"; echo "$XMLTREE" | grep -i exported | while IFS= read -r l; do echo "::error::$l"; done; exit 1; }
-          echo "$XMLTREE" | grep -Eq "android:extractNativeLibs.*(=true|0xffffffff)" || { echo "::error::Missing android:extractNativeLibs=true"; echo "$XMLTREE" | grep -i extractNativeLibs | while IFS= read -r l; do echo "::error::$l"; done; exit 1; }
+          echo "$XMLTREE" | grep -Eq "android:exported.*(=true|0xffffffff)" || { echo "::error::Missing android:exported=true (got: $(echo "$XMLTREE" | grep -i exported | tr '\n' ' '))"; exit 1; }
+          echo "$XMLTREE" | grep -Eq "android:extractNativeLibs.*(=true|0xffffffff)" || { echo "::error::Missing android:extractNativeLibs=true (got: $(echo "$XMLTREE" | grep -i extractNativeLibs | tr '\n' ' '))"; exit 1; }
           echo "$XMLTREE" | grep -q 'loyaldefender' || { echo "::error::Missing loyaldefender in AndroidManifest.xml"; exit 1; }
 
           # 2. Verify all 4 ABIs ship libloyaldefender.so matching System.loadLibrary

@@ -260,8 +260,11 @@ impl App {
         match self.screen {
             Screen::Playing if !self.paused => {
                 let gun = self.live_gun_center();
-                let (_, view) =
-                    world_view(self.state.width as f32, self.state.height as f32, Vec2::ZERO);
+                let (_, view) = world_view(
+                    self.state.width as f32,
+                    self.state.height as f32,
+                    Vec2::ZERO,
+                );
                 let (pcx, pcy, psize) = Self::pause_button_layout();
                 let pause_rect = ui::pause_button_rect(pcx, pcy, psize);
                 self.input
