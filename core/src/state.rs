@@ -2463,20 +2463,19 @@ impl GameState {
                 let mut bi_hit = usize::MAX;
                 match p.kind {
                     ProjectileKind::PlayerRocket { piercing } => {
-                        for pi in 0..self.planes.len() {
-                            if self.planes[pi].crash_spin == f32::NEG_INFINITY {
+                        for (pi, plane) in self.planes.iter().enumerate() {
+                            if plane.crash_spin == f32::NEG_INFINITY {
                                 continue;
                             }
-                            if p.body.intersects(&self.planes[pi].body) {
+                            if p.body.intersects(&plane.body) {
                                 ints_plane = true;
                                 pi_hit = pi;
                                 break;
                             }
                         }
                         if !ints_plane {
-                            for ui in 0..self.units.len() {
-                                if !self.units[ui].dying && p.body.intersects(&self.units[ui].body)
-                                {
+                            for (ui, unit) in self.units.iter().enumerate() {
+                                if !unit.dying && p.body.intersects(&unit.body) {
                                     ints_unit = true;
                                     ui_hit = ui;
                                     break;
@@ -2484,11 +2483,11 @@ impl GameState {
                             }
                         }
                         if !ints_plane && !ints_unit {
-                            for bi in 0..self.bombs.len() {
-                                if self.bombs[bi].fuse_ticks == -1 {
+                            for (bi, bomb) in self.bombs.iter().enumerate() {
+                                if bomb.fuse_ticks == -1 {
                                     continue;
                                 }
-                                if p.body.intersects(&self.bombs[bi].body) {
+                                if p.body.intersects(&bomb.body) {
                                     ints_bomb = true;
                                     bi_hit = bi;
                                     break;
@@ -2501,8 +2500,8 @@ impl GameState {
                         )
                     }
                     ProjectileKind::ChopperRocket | ProjectileKind::ChopperBullet => {
-                        for ui in 0..self.units.len() {
-                            if !self.units[ui].dying && p.body.intersects(&self.units[ui].body) {
+                        for (ui, unit) in self.units.iter().enumerate() {
+                            if !unit.dying && p.body.intersects(&unit.body) {
                                 ints_unit = true;
                                 ui_hit = ui;
                                 break;

@@ -125,6 +125,13 @@ jobs:
       # ------------------------------------------------------------------
       # Asset staging: WAV -> OGG + icon mipmaps (see scripts/prepare_assets.sh)
       # ------------------------------------------------------------------
+      - name: Install asset tools (ffmpeg + ImageMagick)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends ffmpeg imagemagick
+          command -v ffmpeg >/dev/null
+          command -v magick >/dev/null || command -v convert >/dev/null
+
       - name: Prepare assets (audio + icons)
         run: |
           chmod +x scripts/prepare_assets.sh
