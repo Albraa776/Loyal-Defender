@@ -39,23 +39,23 @@ jobs:
         run: |
           if ! OUT="$(cargo fmt --all -- --check 2>&1)"; then
             echo "$OUT"
-            echo "$OUT" | head -n 40 | while IFS= read -r l; do echo "::error::$l"; done
+            echo "$OUT" | head -n 50 | while IFS= read -r l; do echo "::error::$l"; done
             exit 1
           fi
 
       - name: cargo clippy (deny warnings)
         run: |
-          if ! OUT="$(cargo clippy --workspace --all-targets -- -D warnings 2>&1)"; then
+          if ! OUT="$(CARGO_TERM_COLOR=never cargo clippy --workspace --all-targets -- -D warnings 2>&1)"; then
             echo "$OUT"
-            echo "$OUT" | grep -E "^(error|warning|  --> )" | head -n 40 | while IFS= read -r l; do echo "::error::$l"; done
+            echo "$OUT" | grep -E "^(error|warning|  --> | [0-9]+ \|)" | head -n 60 | while IFS= read -r l; do echo "::error::$l"; done
             exit 1
           fi
 
       - name: cargo test (core parity + asset integrity suites)
         run: |
-          if ! OUT="$(cargo test --workspace 2>&1)"; then
+          if ! OUT="$(CARGO_TERM_COLOR=never cargo test --workspace 2>&1)"; then
             echo "$OUT"
-            echo "$OUT" | tail -n 40 | while IFS= read -r l; do echo "::error::$l"; done
+            echo "$OUT" | tail -n 60 | while IFS= read -r l; do echo "::error::$l"; done
             exit 1
           fi
           echo "$OUT" | tail -n 30

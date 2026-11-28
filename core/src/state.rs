@@ -1417,7 +1417,7 @@ impl GameState {
                     // Only retire after crossing the *far* edge (never while
                     // still approaching from the off-screen spawn margin).
                     let exited_far = (plane.dir > 0.0 && plane.body.x > self.width as f32 + 100.0)
-                        || (plane.dir < 0.0 && plane.body.x + plane.body.w as f32 < -100.0);
+                        || (plane.dir < 0.0 && (plane.body.x + plane.body.w as f32) < -100.0);
                     if exited_far {
                         // Leaves the screen without dropping (`bxa.h()`).
                         plane.crashing = true;

@@ -138,9 +138,9 @@ jobs:
       # ------------------------------------------------------------------
       - name: cargo check --workspace
         run: |
-          if ! OUT="$(cargo check --workspace 2>&1)"; then
+          if ! OUT="$(CARGO_TERM_COLOR=never cargo check --workspace 2>&1)"; then
             echo "$OUT"
-            echo "$OUT" | grep -E "^(error|  --> )" | head -n 40 | while IFS= read -r l; do echo "::error::$l"; done
+            echo "$OUT" | grep -E "^(error|warning|  --> | [0-9]+ \|)" | head -n 60 | while IFS= read -r l; do echo "::error::$l"; done
             exit 1
           fi
 
@@ -157,9 +157,9 @@ jobs:
       # ------------------------------------------------------------------
       - name: Build universal APK
         run: |
-          if ! OUT="$(cargo quad-apk build --package loyaldefender --release --nosign 2>&1)"; then
+          if ! OUT="$(CARGO_TERM_COLOR=never cargo quad-apk build --package loyaldefender --release --nosign 2>&1)"; then
             echo "$OUT"
-            echo "$OUT" | tail -n 50 | while IFS= read -r l; do echo "::error::$l"; done
+            echo "$OUT" | tail -n 60 | while IFS= read -r l; do echo "::error::$l"; done
             exit 1
           fi
           ls -la target/android-artifacts/release/apk/
