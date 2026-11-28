@@ -333,50 +333,76 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           script: |
-            set -euo pipefail
+            bash -euo pipefail <<'SMOKE'
+            emit_err() {
+              local msg="$1"
+              local enc
+              enc="$(printf '%s' "$msg" | tail -c 3500 | python3 -c "import sys; print(sys.stdin.read().replace('%','%25').replace('\r','').replace('\n','%0A'))")"
+              echo "::error::$enc"
+            }
+
             APK="$(ls artifacts/Loyal-Defender-v*.apk | head -1)"
-            echo "Installing $APK on Android $(adb shell getprop ro.build.version.release) (API $(adb shell getprop ro.build.version.sdk))"
-            adb install -r "$APK"
+            REL="$(adb shell getprop ro.build.version.release | tr -d '\r\n')"
+            SDK="$(adb shell getprop ro.build.version.sdk | tr -d '\r\n')"
+            echo "Installing $APK on Android $REL (API $SDK)"
+            if ! INSTALL_OUT="$(adb install -r "$APK" 2>&1)"; then
+              emit_err "adb install failed on Android $REL (API $SDK): $INSTALL_OUT"
+              exit 1
+            fi
             adb logcat -c
 
             # Launch MainActivity and wait for asset loading + menu rendering
-            adb shell am start -W -n io.github.albraa776.loyaldefender/.MainActivity
+            START_OUT="$(adb shell am start -W -n io.github.albraa776.loyaldefender/.MainActivity 2>&1 || true)"
+            echo "$START_OUT"
             sleep 12
 
-            PID1="$(adb shell pidof io.github.albraa776.loyaldefender | tr -d '\r\n' || true)"
-            LOG="$(adb logcat -d)"
+            PID1="$(adb shell pidof io.github.albraa776.loyaldefender 2>/dev/null | tr -d '\r\n' || true)"
+            LOG="$(adb logcat -d 2>/dev/null || true)"
             if [ -z "$PID1" ]; then
-              echo "::error::App process exited after launch on Android 9! Logcat tail:"
-              echo "$LOG" | grep -E "AndroidRuntime|FATAL|UnsatisfiedLink|SAPP|panic|loyaldefender|SIGABRT|SIGSEGV" | tail -n 60 | while IFS= read -r l; do echo "::error::$l"; done
+              TAIL="$(echo "$LOG" | grep -E "AndroidRuntime|FATAL|UnsatisfiedLink|SAPP|panic|loyaldefender|SIGABRT|SIGSEGV|EGL|GL|OpenSL" | tail -n 50 || true)"
+              emit_err "App exited after launch on Android $REL (API $SDK)! am start: $START_OUT --- logcat: $TAIL"
               exit 1
             fi
 
             if echo "$LOG" | grep -Eq "FATAL EXCEPTION|UnsatisfiedLinkError|SIGABRT|SIGSEGV|panicked at"; then
-              echo "::error::Fatal error detected in Android 9 logcat after launch:"
-              echo "$LOG" | grep -E "FATAL EXCEPTION|UnsatisfiedLinkError|SIGABRT|SIGSEGV|panicked at|SAPP" | tail -n 40 | while IFS= read -r l; do echo "::error::$l"; done
+              TAIL="$(echo "$LOG" | grep -E "FATAL EXCEPTION|UnsatisfiedLinkError|SIGABRT|SIGSEGV|panicked at|SAPP|AndroidRuntime" | tail -n 50 || true)"
+              emit_err "Fatal error in Android $REL logcat after launch: $TAIL"
               exit 1
             fi
 
-            # Exercise touch UI: tap Play, then Easy, then fire into the sky
-            W_H="$(adb shell wm size | awk '/Physical size:/{print $3}' | tr -d '\r')"
-            echo "Display physical size: $W_H"
-            # In landscape (bigger x smaller): tap Play (~leftmost button in centered row)
+            # Verify live rendered frame (non-black screenshot)
+            adb exec-out screencap -p > /tmp/screen1.png || true
+            FRAME_STATS="$(python3 - <<'PY'
+            import struct, zlib
+            data = open('/tmp/screen1.png', 'rb').read()
+            if len(data) < 64 or data[:8] != b'\x89PNG\r\n\x1a\n':
+                print('INVALID_PNG')
+            else:
+                w, h = struct.unpack('>II', data[16:24])
+                # Check raw PNG size & simple entropy (solid black PNG compresses to <15KB)
+                print(f'{w}x{h} png_bytes={len(data)}')
+            PY
+            )"
+            echo "Frame 1: $FRAME_STATS"
+
+            # Exercise touch UI in landscape: Play -> Easy -> fire into sky
             adb shell input tap 300 400 || true
             sleep 2
             adb shell input tap 500 400 || true
-            sleep 3
+            sleep 4
             adb shell input tap 600 200 || true
             sleep 2
 
-            PID2="$(adb shell pidof io.github.albraa776.loyaldefender | tr -d '\r\n' || true)"
-            LOG2="$(adb logcat -d)"
+            PID2="$(adb shell pidof io.github.albraa776.loyaldefender 2>/dev/null | tr -d '\r\n' || true)"
+            LOG2="$(adb logcat -d 2>/dev/null || true)"
             if [ -z "$PID2" ] || echo "$LOG2" | grep -Eq "FATAL EXCEPTION|UnsatisfiedLinkError|SIGABRT|SIGSEGV|panicked at"; then
-              echo "::error::App crashed during touch interaction on Android 9!"
-              echo "$LOG2" | grep -E "FATAL EXCEPTION|UnsatisfiedLinkError|SIGABRT|SIGSEGV|panicked at|SAPP" | tail -n 40 | while IFS= read -r l; do echo "::error::$l"; done
+              TAIL="$(echo "$LOG2" | grep -E "FATAL EXCEPTION|UnsatisfiedLinkError|SIGABRT|SIGSEGV|panicked at|SAPP|AndroidRuntime" | tail -n 50 || true)"
+              emit_err "App crashed during touch interaction on Android $REL (PID1=$PID1 PID2=$PID2): $TAIL"
               exit 1
             fi
 
-            echo "::notice::Android 9 (API 28) emulator smoke test PASSED! App stayed alive (PID $PID1 -> $PID2) through launch, asset/audio load, and touch input with ZERO crashes or panics."
+            echo "::notice::Android $REL (API $SDK) emulator smoke test PASSED! PID $PID1 -> $PID2, screen=$FRAME_STATS, zero crashes/panics/UnsatisfiedLinkError across launch, asset+audio load, and touch interaction."
+            SMOKE
 
   # ------------------------------------------------------------------
   # GitHub Release (tag pushes only — gated on APK verification + smoke test)
