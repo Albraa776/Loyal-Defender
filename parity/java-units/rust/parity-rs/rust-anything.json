@@ -1,0 +1,669 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "C:\\Users\\Albaraa\\Documents\\Loyal Defender\\loyal-defender\\parity\\java-units",
+  "unit": "parity/",
+  "language": "java",
+  "kind": "ffi",
+  "crate_name": "parity-rs",
+  "exports": [
+    {
+      "name": "xorshift32",
+      "file": "parity/Units.java",
+      "line": 27,
+      "params": [
+        {
+          "name": "s",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int",
+      "prototype": "parity.Units.xorshift32(int s)"
+    },
+    {
+      "name": "rngNextInt",
+      "file": "parity/Units.java",
+      "line": 42,
+      "params": [
+        {
+          "name": "seed",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "long"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int",
+      "prototype": "parity.Units.rngNextInt(long seed)"
+    },
+    {
+      "name": "rngNextIntBounded",
+      "file": "parity/Units.java",
+      "line": 51,
+      "params": [
+        {
+          "name": "seed",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "long"
+        },
+        {
+          "name": "bound",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int",
+      "prototype": "parity.Units.rngNextIntBounded(long seed, int bound)"
+    },
+    {
+      "name": "rngNextFloat",
+      "file": "parity/Units.java",
+      "line": 91,
+      "params": [
+        {
+          "name": "seed",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "long"
+        }
+      ],
+      "returns": "number",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "float",
+      "prototype": "parity.Units.rngNextFloat(long seed)"
+    },
+    {
+      "name": "rngNextBoolean",
+      "file": "parity/Units.java",
+      "line": 97,
+      "params": [
+        {
+          "name": "seed",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "long"
+        }
+      ],
+      "returns": "boolean",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "boolean",
+      "prototype": "parity.Units.rngNextBoolean(long seed)"
+    },
+    {
+      "name": "rngNextLong",
+      "file": "parity/Units.java",
+      "line": 102,
+      "params": [
+        {
+          "name": "seed",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "long"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "long",
+      "prototype": "parity.Units.rngNextLong(long seed)"
+    },
+    {
+      "name": "rngNextDouble",
+      "file": "parity/Units.java",
+      "line": 107,
+      "params": [
+        {
+          "name": "seed",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "long"
+        }
+      ],
+      "returns": "number",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "double",
+      "prototype": "parity.Units.rngNextDouble(long seed)"
+    },
+    {
+      "name": "rngCentered",
+      "file": "parity/Units.java",
+      "line": 113,
+      "params": [
+        {
+          "name": "seed",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "long"
+        },
+        {
+          "name": "bound",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int",
+      "prototype": "parity.Units.rngCentered(long seed, int bound)"
+    },
+    {
+      "name": "rngAdvance",
+      "file": "parity/Units.java",
+      "line": 118,
+      "params": [
+        {
+          "name": "seed",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "steps",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int",
+      "prototype": "parity.Units.rngAdvance(int seed, int steps)"
+    },
+    {
+      "name": "waveBudget",
+      "file": "parity/Units.java",
+      "line": 131,
+      "params": [
+        {
+          "name": "wave",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int",
+      "prototype": "parity.Units.waveBudget(int wave)"
+    },
+    {
+      "name": "pickPlaneType",
+      "file": "parity/Units.java",
+      "line": 140,
+      "params": [
+        {
+          "name": "state",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        }
+      ],
+      "returns": "int[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int[]",
+      "prototype": "parity.Units.pickPlaneType(int state)"
+    },
+    {
+      "name": "buyUpgrades",
+      "file": "parity/Units.java",
+      "line": 169,
+      "params": [
+        {
+          "name": "state",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "remaining",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "groupSize",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "wave",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        }
+      ],
+      "returns": "int[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int[]",
+      "prototype": "parity.Units.buyUpgrades(int state, int remaining, int groupSize, int wave)"
+    },
+    {
+      "name": "splitBudget",
+      "file": "parity/Units.java",
+      "line": 218,
+      "params": [
+        {
+          "name": "state",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "budget",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        }
+      ],
+      "returns": "int[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int[]",
+      "prototype": "parity.Units.splitBudget(int state, int budget)"
+    },
+    {
+      "name": "flakCooldownFrames",
+      "file": "parity/Units.java",
+      "line": 241,
+      "params": [
+        {
+          "name": "flakLevel",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int",
+      "prototype": "parity.Units.flakCooldownFrames(int flakLevel)"
+    },
+    {
+      "name": "speedRatio",
+      "file": "parity/Units.java",
+      "line": 250,
+      "params": [
+        {
+          "name": "difficulty",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "String"
+        }
+      ],
+      "returns": "number",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "double",
+      "prototype": "parity.Units.speedRatio(String difficulty)"
+    },
+    {
+      "name": "hardRatio",
+      "file": "parity/Units.java",
+      "line": 264,
+      "params": [],
+      "returns": "number",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "double",
+      "prototype": "parity.Units.hardRatio()"
+    },
+    {
+      "name": "terrainSummary",
+      "file": "parity/Units.java",
+      "line": 279,
+      "params": [
+        {
+          "name": "state",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "width",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "height",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        }
+      ],
+      "returns": "int[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int[]",
+      "prototype": "parity.Units.terrainSummary(int state, int width, int height)"
+    },
+    {
+      "name": "rankIndex",
+      "file": "parity/Units.java",
+      "line": 387,
+      "params": [
+        {
+          "name": "score",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int",
+      "prototype": "parity.Units.rankIndex(int score)"
+    },
+    {
+      "name": "rankName",
+      "file": "parity/Units.java",
+      "line": 391,
+      "params": [
+        {
+          "name": "score",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "String",
+      "prototype": "parity.Units.rankName(int score)"
+    },
+    {
+      "name": "wavesToNextRank",
+      "file": "parity/Units.java",
+      "line": 400,
+      "params": [
+        {
+          "name": "score",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int",
+      "prototype": "parity.Units.wavesToNextRank(int score)"
+    },
+    {
+      "name": "bombFallSpeed",
+      "file": "parity/Units.java",
+      "line": 410,
+      "params": [
+        {
+          "name": "ratio",
+          "ts_type": "number",
+          "optional": false,
+          "rest": false,
+          "native_type": "double"
+        },
+        {
+          "name": "d",
+          "ts_type": "number",
+          "optional": false,
+          "rest": false,
+          "native_type": "double"
+        },
+        {
+          "name": "bombScale",
+          "ts_type": "number",
+          "optional": false,
+          "rest": false,
+          "native_type": "double"
+        }
+      ],
+      "returns": "number",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "double",
+      "prototype": "parity.Units.bombFallSpeed(double ratio, double d, double bombScale)"
+    },
+    {
+      "name": "bombIsDud",
+      "file": "parity/Units.java",
+      "line": 415,
+      "params": [
+        {
+          "name": "seed",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "long"
+        }
+      ],
+      "returns": "boolean",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "boolean",
+      "prototype": "parity.Units.bombIsDud(long seed)"
+    },
+    {
+      "name": "bonusBombKind",
+      "file": "parity/Units.java",
+      "line": 420,
+      "params": [
+        {
+          "name": "seed",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "long"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int",
+      "prototype": "parity.Units.bonusBombKind(long seed)"
+    },
+    {
+      "name": "fragmentCount",
+      "file": "parity/Units.java",
+      "line": 425,
+      "params": [
+        {
+          "name": "kind",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "String"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int",
+      "prototype": "parity.Units.fragmentCount(String kind)"
+    },
+    {
+      "name": "upgradeLoss",
+      "file": "parity/Units.java",
+      "line": 449,
+      "params": [
+        {
+          "name": "state",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "hasBoots",
+          "ts_type": "boolean",
+          "optional": false,
+          "rest": false,
+          "native_type": "boolean"
+        },
+        {
+          "name": "armored",
+          "ts_type": "boolean",
+          "optional": false,
+          "rest": false,
+          "native_type": "boolean"
+        },
+        {
+          "name": "ammo",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        }
+      ],
+      "returns": "int[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int[]",
+      "prototype": "parity.Units.upgradeLoss(int state, boolean hasBoots, boolean armored, int ammo)"
+    },
+    {
+      "name": "spawnX",
+      "file": "parity/Units.java",
+      "line": 479,
+      "params": [
+        {
+          "name": "state",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "wave",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "width",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "d",
+          "ts_type": "number",
+          "optional": false,
+          "rest": false,
+          "native_type": "double"
+        }
+      ],
+      "returns": "int[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int[]",
+      "prototype": "parity.Units.spawnX(int state, int wave, int width, double d)"
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}

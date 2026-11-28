@@ -1,0 +1,263 @@
+//! Combat rules: gun damage/lives, flak, upgrade losses on respawn, pilot
+//! capture, EMP, armor piercing, gas poison.
+
+use crate::rng::GameRng;
+
+pub use crate::waves::flak_cooldown_frames as flak_cooldown;
+
+/// Gun/ground-unit hit points (`bwt.i = 80`) and regen (`+1 hp/frame`).
+pub const HP: i32 = 80;
+/// Starting gun lives (`Game.B = cdy.K ? 1 : 3`, `cdy.K` false → 3).
+pub const START_LIVES: i32 = 3;
+/// Player rocket cooldown ms (`RocketLauncher.e()`: `c + 200 < now`) → 5 ticks.
+pub const ROCKET_COOLDOWN_TICKS: i32 = 5;
+/// Dud bomb fuse (`bvm`: 2 s wall-clock) → 50 ticks at 25 Hz.
+pub const DUD_FUSE_TICKS: i32 = 50;
+/// Grenade fuse (`bvy`: 5000 ms wall-clock) → 125 ticks at 25 Hz.
+pub const GRENADE_FUSE_TICKS: i32 = 125;
+/// Parachute freefall death threshold (`bvu.d()` case 0: counter > 9.5).
+pub const FREEFALL_DEATH_FRAMES: f32 = 9.5;
+/// Drowning sink frames (`bwt.L()`): 60.
+pub const DROWN_FRAMES: i32 = 60;
+/// Death animation frames (`bwt.M()`): 30.
+pub const DEATH_ANIM_FRAMES: i32 = 30;
+/// Wave-complete / game-over delay (`GameStateController.w()`): 40 frames.
+pub const STATE_DELAY_FRAMES: i32 = 40;
+/// Bomb crater/kill radius: `bvm.a = (int)(d() * 25)`.
+pub const BOMB_RADIUS: f32 = 25.0;
+/// Player-rocket explosion radius: `bwq.c() = (int)(d() * 10)`.
+pub const PLAYER_ROCKET_RADIUS: f32 = 10.0;
+/// Grenade blast radius: `bvy.g = (int)(d() * 45)`.
+pub const GRENADE_RADIUS: f32 = 45.0;
+/// Nuke crater radius: `bwg.l = (int)(d() * 75)`.
+pub const NUKE_RADIUS: f32 = 75.0;
+/// Fire patch size: `bwc` 21·d() × 21·d().
+pub const FIRE_PATCH_SIZE: f32 = 21.0;
+/// Gas cloud size: `bvx` 27·d() × 41·d().
+pub const GAS_CLOUD_SIZE: (f32, f32) = (27.0, 41.0);
+/// Fragment (cluster) explosion radius: `bvv.e = (int)(d() * 20)`.
+pub const FRAGMENT_RADIUS: f32 = 20.0;
+/// Gun dig radius (`bwm.o = (int)(d() * 5)`), path step `4·d()`.
+pub const DIG_RADIUS: f32 = 5.0;
+pub const DIG_PATH_STEP: f32 = 4.0;
+/// Surface-search depth for walking = house sprite height / 2 (`bwh.a`).
+pub const SURFACE_SEARCH_DEPTH: i32 = crate::terrain::HOUSE_H / 2;
+/// Walk speed multiplier (`bwm.O = ±1.2`, applied as `1.2 · v · d()`).
+pub const WALK_SPEED: f32 = 1.2;
+/// Jump gravity (`bwm.O()`: +0.2 free fall, +0.1 blocked).
+pub const JUMP_GRAVITY_FREE: f32 = 0.2;
+pub const JUMP_GRAVITY_BLOCKED: f32 = 0.1;
+/// Max fall speed (`bwm.d()`: `N = min(2, N + 0.2)`).
+pub const MAX_FALL_SPEED: f32 = 2.0;
+/// Crash spin base (`bvk.c = 0.01`), growth `e = (rnd(3)+1)/10 + 1` → 1.1..1.3.
+pub const CRASH_SPIN: f32 = 0.01;
+/// Paradropper carrier split (`bwi.m()`: `rnd(4) == 0` → gas carrier).
+pub const GAS_CARRIER_DIVISOR: i32 = 4;
+/// Gas-carrier 1/80 blood-particle chance per frame (`bwb.h()`).
+pub const GAS_CARRIER_BLOOD_DIVISOR: i32 = 80;
+/// Paragunner fire chance per frame (`bwk.c()`: `rnd(200) == 0`).
+pub const PARAGUNNER_FIRE_DIVISOR: i32 = 200;
+/// Pilot drift re-roll interval (`bvu.a()`: `rnd(150) == 0`).
+pub const DRIFT_REROLL_DIVISOR: i32 = 150;
+
+/// Which upgrade the gun lost on respawn (`bwm.P()`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UpgradeLoss {
+    /// No upgrade lost (nothing to lose).
+    None,
+    /// Multi-Jump Boots lost (`c = 2`).
+    Boots,
+    /// Armor Piercing Rockets lost (`f = false`).
+    Armor,
+    /// One extra rocket lost (`b--`).
+    Rocket,
+}
+
+/// `bwm.P()` — exact respawn-loss roll. At most ONE upgrade is lost:
+/// per iteration: 1/3 lose boots (if owned), else 1/2 lose armor (if owned),
+/// else lose 1 rocket (if more than one); loops up to 100 times when nothing
+/// can be lost (consuming RNG, like the original).
+pub fn upgrade_loss(rng: &mut GameRng, has_boots: bool, armored: bool, ammo: i32) -> UpgradeLoss {
+    for _ in 0..100 {
+        if rng.next_int_bounded(3) == 0 && has_boots {
+            return UpgradeLoss::Boots;
+        }
+        if rng.next_int_bounded(2) == 0 && armored {
+            return UpgradeLoss::Armor;
+        }
+        if ammo > 1 {
+            return UpgradeLoss::Rocket;
+        }
+    }
+    UpgradeLoss::None
+}
+
+/// Pilot capture / gas-carrier touch resolution (`bvu.a(bwt)` overrides).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitTouch {
+    /// Pilot captured: `game.h()` → +1 life, respawn gun if dead.
+    Capture,
+    /// Gas carrier: gun dies instantly (`bwb.a(bwt)` → `bwtVar.g()`).
+    KillGun,
+    /// Dud carrier: harmless (`bwk.a(bwt)` empty).
+    Harmless,
+}
+
+pub fn unit_touch(kind: crate::entities::UnitKind) -> UnitTouch {
+    match kind {
+        crate::entities::UnitKind::Pilot => UnitTouch::Capture,
+        crate::entities::UnitKind::GasCarrier => UnitTouch::KillGun,
+        crate::entities::UnitKind::DudCarrier => UnitTouch::Harmless,
+    }
+}
+
+/// Radius kill check — `Game.a(x, y, radius)`: ground units whose *center* is
+/// within `radius` of `(x, y)` die (`(dx² + dy²) < radius²`).
+pub fn within_radius(cx: f32, cy: f32, x: f32, y: f32, radius: f32) -> bool {
+    let dx = cx - x;
+    let dy = cy - y;
+    dx * dx + dy * dy < radius * radius
+}
+
+/// Paradropper payload roll (`bwi.m()`): 1/4 gas carrier, else dud carrier.
+pub fn paradropper_payload(rng: &mut GameRng) -> crate::entities::UnitKind {
+    if rng.next_int_bounded(GAS_CARRIER_DIVISOR) == 0 {
+        crate::entities::UnitKind::GasCarrier
+    } else {
+        crate::entities::UnitKind::DudCarrier
+    }
+}
+
+/// Paragunner action (`bwk.c()`): 1/200 per frame when a gun exists, then
+/// 1/2 grenade else rocket (`bvh.a(2) == 0` → grenade).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParagunnerAction {
+    None,
+    Grenade,
+    Rocket,
+}
+
+pub fn paragunner_action(rng: &mut GameRng) -> ParagunnerAction {
+    if rng.next_int_bounded(PARAGUNNER_FIRE_DIVISOR) != 0 {
+        return ParagunnerAction::None;
+    }
+    if rng.next_int_bounded(2) == 0 {
+        ParagunnerAction::Grenade
+    } else {
+        ParagunnerAction::Rocket
+    }
+}
+
+/// Supply crate type roll — `bwu`: `e[bvh.a(e.length)]`, 4 equal kinds.
+pub fn roll_crate_kind(rng: &mut GameRng) -> crate::entities::CrateKind {
+    match rng.next_int_bounded(4) {
+        0 => crate::entities::CrateKind::Emp,
+        1 => crate::entities::CrateKind::ExtraRocket,
+        2 => crate::entities::CrateKind::ArmorPiercing,
+        _ => crate::entities::CrateKind::MultiJumpBoots,
+    }
+}
+
+/// Nuke air-burst resolution (`bwf.a()`): `bvh.a(1) == 0` is *always* true, so
+/// a shot-down nuke ALWAYS disarms ("Disarmed! Get the warhead!") — the spec's
+/// 50% guess was wrong; recorded as a resolved [VERIFY] gap.
+pub const NUKE_ALWAYS_DISARMS: bool = true;
+
+/// `bvk.a(bwq)` — bullet hit resolution for a non-crashing plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulletHit {
+    /// Flak plane deflected the bullet (`m != 0 && h == 0`): bullet explodes on
+    /// the hull, flak cooldown restarts.
+    Deflect,
+    /// `rnd(crashOnHitProbability) == 0` → catch fire and crash (`c()`).
+    CatchFire,
+    /// Otherwise immediate fireball (`c_()`).
+    Fireball,
+}
+
+pub fn bullet_hit(rng: &mut GameRng, flak_level: i32, flak_cooldown_left: i32) -> BulletHit {
+    if flak_level != 0 && flak_cooldown_left == 0 {
+        BulletHit::Deflect
+    } else if rng.next_int_bounded(8) == 0 {
+        BulletHit::CatchFire
+    } else {
+        BulletHit::Fireball
+    }
+}
+
+/// Crash ending (`bvk.g()`): `rnd(3) == 0` → mid-air fireball, else terrain
+/// crater + crashland.
+pub fn crash_ends_in_fireball(rng: &mut GameRng) -> bool {
+    rng.next_int_bounded(3) == 0
+}
+
+/// `bvk.c()` — crash start parameters: drift roll (`rnd(5)` → case 0 −0.01,
+/// case 1 +0.01, else 0), spin growth `(rnd(3)+1)/10 + 1` → 1.1..1.3.
+pub fn roll_crash_params(rng: &mut GameRng) -> (f32, f32) {
+    let drift = match rng.next_int_bounded(5) {
+        0 => -0.01,
+        1 => 0.01,
+        _ => 0.0,
+    };
+    let grow = ((rng.next_int_bounded(3) + 1) as f32 / 10.0) + 1.0;
+    (drift, grow)
+}
+
+/// Pilot eject roll (`bvk.c()`: `bvh.a(pilotEjectProbability) == 0 && !on_fire`).
+/// Planes set on fire by bullets (`a()`) never eject pilots.
+pub fn pilot_ejects(rng: &mut GameRng, on_fire: bool) -> bool {
+    !on_fire && rng.next_int_bounded(4) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entities::UnitKind;
+
+    #[test]
+    fn upgrade_loss_priority() {
+        let _rng = GameRng::new(2024);
+        // With everything owned, exactly one loss happens; all three outcomes
+        // are reachable across seeds.
+        let mut saw = std::collections::HashSet::new();
+        for seed in 1..200 {
+            let mut r = GameRng::new(seed * 7919);
+            let loss = upgrade_loss(&mut r, true, true, 2);
+            saw.insert(loss);
+        }
+        assert!(saw.contains(&UpgradeLoss::Boots));
+        assert!(saw.contains(&UpgradeLoss::Armor));
+        assert!(saw.contains(&UpgradeLoss::Rocket));
+        // Nothing owned → no loss.
+        let mut r = GameRng::new(5);
+        assert_eq!(upgrade_loss(&mut r, false, false, 1), UpgradeLoss::None);
+    }
+
+    #[test]
+    fn touch_semantics() {
+        assert_eq!(unit_touch(UnitKind::Pilot), UnitTouch::Capture);
+        assert_eq!(unit_touch(UnitKind::GasCarrier), UnitTouch::KillGun);
+        assert_eq!(unit_touch(UnitKind::DudCarrier), UnitTouch::Harmless);
+    }
+
+    #[test]
+    fn radius_kill_matches_game_a() {
+        assert!(within_radius(10.0, 10.0, 10.0, 10.0, 25.0));
+        assert!(within_radius(10.0, 10.0, 30.0, 10.0, 25.0));
+        assert!(!within_radius(10.0, 10.0, 40.0, 10.0, 25.0));
+    }
+
+    #[test]
+    fn flak_reexport() {
+        assert_eq!(flak_cooldown(2), 75);
+    }
+
+    #[test]
+    fn bullet_hit_flak_deflects_first() {
+        let mut rng = GameRng::new(1);
+        assert_eq!(bullet_hit(&mut rng, 1, 0), BulletHit::Deflect);
+        // Cooldown running → normal roll.
+        let hit = bullet_hit(&mut rng, 1, 10);
+        assert_ne!(hit, BulletHit::Deflect);
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "loyal-defender-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-logic core of Loyal Defender: a faithful Rust rebuild of Air Attack (dk.logisoft.airattackfull) gameplay simulation."
+publish = false
+
+[dependencies]
+# std only: the core must stay a deterministic, dependency-free simulation.
+
+[dev-dependencies]
+serde_json = "1"

@@ -1,0 +1,15 @@
+# --- Rust build output ---
+/target/
+
+# --- Generated Android resources (CI expands branding/icon.png into these) ---
+game/res/
+
+# --- Generated audio: WAV masters are committed; OGG is produced by CI ---
+game/assets/sfx/*.ogg
+
+# --- Parity harness local javac output ---
+parity/java-units/out/
+
+# --- Release outputs (should only ever exist on CI runners) ---
+*.apk
+Loyal-Defender-*.zip

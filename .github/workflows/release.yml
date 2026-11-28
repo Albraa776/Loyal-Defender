@@ -1,0 +1,194 @@
+name: Release (APK + source ZIP)
+
+# Builds the signed universal Android APK (arm64-v8a + armeabi-v7a + x86_64)
+# and a source ZIP on every push to main, manual dispatch, and v* tags.
+# Tag pushes additionally publish a GitHub Release with both files attached.
+# See docs/BUILD.md and docs/RELEASING.md.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write # needed to create GitHub Releases on tags
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned commit of not-fl3/cargo-quad-apk (master, 2026-07-28,
+  # "add MainActivity.java hooks for ResizingLayout"). Bump deliberately.
+  CARGO_QUAD_APK_COMMIT: d411c8fe1c08339e46d7dc6b40ac04ea5e3a01b6
+
+jobs:
+  apk:
+    name: Build, sign, publish APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # ------------------------------------------------------------------
+      # Version single source of truth
+      # ------------------------------------------------------------------
+      - name: Read version.properties
+        id: version
+        run: |
+          VERSION_NAME="$(sed -n 's/^VERSION_NAME=//p' version.properties | tr -d '[:space:]')"
+          VERSION_CODE="$(sed -n 's/^VERSION_CODE=//p' version.properties | tr -d '[:space:]')"
+          [ -n "$VERSION_NAME" ] || { echo "::error::VERSION_NAME missing from version.properties"; exit 1; }
+          [ -n "$VERSION_CODE" ] || { echo "::error::VERSION_CODE missing from version.properties"; exit 1; }
+          echo "name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "versionName=$VERSION_NAME versionCode=$VERSION_CODE"
+
+      - name: Verify tag matches version.properties
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          WANT="v${{ steps.version.outputs.name }}"
+          if [ "$TAG" != "$WANT" ]; then
+            echo "::error::Tag '$TAG' does not match version.properties (expected '$WANT')."
+            exit 1
+          fi
+
+      - name: Verify game/Cargo.toml versions match version.properties
+        run: |
+          if [ ! -f game/Cargo.toml ]; then
+            echo "::warning::game/Cargo.toml not present yet; skipping version cross-check."
+            exit 0
+          fi
+          pkg_version="$(sed -n '/^\[package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p;}' game/Cargo.toml | head -1)"
+          meta_name="$(sed -n 's/^version_name *= *"\(.*\)"/\1/p' game/Cargo.toml | head -1)"
+          meta_code="$(sed -n 's/^version_code *= *\([0-9][0-9]*\).*/\1/p' game/Cargo.toml | head -1)"
+          fail=0
+          [ "$pkg_version" = "${{ steps.version.outputs.name }}" ] || { echo "::error::game/Cargo.toml [package] version '$pkg_version' != VERSION_NAME (${{ steps.version.outputs.name }})"; fail=1; }
+          [ "$meta_name" = "${{ steps.version.outputs.name }}" ] || { echo "::error::game/Cargo.toml metadata version_name '$meta_name' != VERSION_NAME (${{ steps.version.outputs.name }})"; fail=1; }
+          [ "$meta_code" = "${{ steps.version.outputs.code }}" ] || { echo "::error::game/Cargo.toml metadata version_code '$meta_code' != VERSION_CODE (${{ steps.version.outputs.code }})"; fail=1; }
+          exit $fail
+
+      # ------------------------------------------------------------------
+      # Toolchain
+      # ------------------------------------------------------------------
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Rust stable with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+
+      - name: Cache cargo build state
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache cargo-quad-apk binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-quad-apk
+          key: cargo-quad-apk-${{ env.CARGO_QUAD_APK_COMMIT }}
+
+      - name: Install cargo-quad-apk (pinned commit)
+        run: |
+          if [ -x "$HOME/.cargo/bin/cargo-quad-apk" ]; then
+            echo "cargo-quad-apk restored from cache"
+          else
+            cargo install --locked --git https://github.com/not-fl3/cargo-quad-apk --rev "$CARGO_QUAD_APK_COMMIT"
+          fi
+          test -x "$HOME/.cargo/bin/cargo-quad-apk"
+          cargo-quad-apk --help >/dev/null
+          echo "cargo-quad-apk ready"
+
+      - name: Export Android packaging environment
+        run: |
+          {
+            echo "ANDROID_HOME=${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+            echo "NDK_HOME=${ANDROID_NDK_HOME:-/usr/local/lib/android/sdk/ndk/27.3.13750724}"
+          } >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "NDK=$ANDROID_NDK_HOME"
+
+      # ------------------------------------------------------------------
+      # Compile sanity (fail fast before packaging)
+      # ------------------------------------------------------------------
+      - name: cargo check --workspace
+        run: cargo check --workspace
+
+      # ------------------------------------------------------------------
+      # Asset staging: WAV -> OGG + icon mipmaps (see scripts/prepare_assets.sh)
+      # ------------------------------------------------------------------
+      - name: Prepare assets (audio + icons)
+        run: |
+          chmod +x scripts/prepare_assets.sh
+          ./scripts/prepare_assets.sh
+
+      # ------------------------------------------------------------------
+      # Package: universal APK, all 3 ABIs, unsigned+zipaligned (--nosign)
+      # ------------------------------------------------------------------
+      - name: Build universal APK
+        run: |
+          cargo quad-apk build --package loyal-defender --release --nosign
+          ls -la target/android-artifacts/release/apk/
+
+      # ------------------------------------------------------------------
+      # Sign with the committed public release keystore
+      # ------------------------------------------------------------------
+      - name: Sign APK with apksigner
+        run: |
+          VERSION="${{ steps.version.outputs.name }}"
+          UNSIGNED_APK="target/android-artifacts/release/apk/loyal-defender.apk"
+          [ -f "$UNSIGNED_APK" ] || UNSIGNED_APK="$(find target/android-artifacts -name '*.apk' | head -1)"
+          [ -f "$UNSIGNED_APK" ] || { echo "::error::No APK produced by cargo quad-apk"; exit 1; }
+
+          PROP=branding/keystore.properties
+          KS_FILE="$(grep '^keystore.file=' "$PROP" | cut -d= -f2- | tr -d '[:space:]')"
+          KS_ALIAS="$(grep '^keystore.alias=' "$PROP" | cut -d= -f2- | tr -d '[:space:]')"
+          KS_PASS="$(grep '^keystore.password=' "$PROP" | cut -d= -f2- | tr -d '[:space:]')"
+          KS_KEY_PASS="$(grep '^keystore.key_password=' "$PROP" | cut -d= -f2- | tr -d '[:space:]')"
+
+          BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+          echo "Using apksigner from $BUILD_TOOLS"
+
+          OUT="Loyal-Defender-v${VERSION}.apk"
+          "$APKSIGNER" sign \
+            --ks "$KS_FILE" \
+            --ks-key-alias "$KS_ALIAS" \
+            --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$KS_KEY_PASS" \
+            --out "$OUT" \
+            "$UNSIGNED_APK"
+
+          "$APKSIGNER" verify --print-certs "$OUT"
+          echo "SIGNED_APK=$OUT" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------------
+      # Source ZIP from git HEAD (tracked files only; never build outputs)
+      # ------------------------------------------------------------------
+      - name: Create source ZIP
+        run: |
+          VERSION="${{ steps.version.outputs.name }}"
+          git archive --format=zip -o "Loyal-Defender-source-v${VERSION}.zip" HEAD
+          ls -la Loyal-Defender-*
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Loyal-Defender-v${{ steps.version.outputs.name }}
+          path: |
+            Loyal-Defender-v*.apk
+            Loyal-Defender-source-v*.zip
+          if-no-files-found: error
+
+      # ------------------------------------------------------------------
+      # GitHub Release (tag pushes only)
+      # ------------------------------------------------------------------
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Loyal-Defender-v*.apk
+            Loyal-Defender-source-v*.zip
+          generate_release_notes: true

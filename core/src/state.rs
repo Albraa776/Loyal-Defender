@@ -1,0 +1,2976 @@
+//! `GameState` — the deterministic 25 Hz simulation core.
+//!
+//! Contract for the app agent:
+//! - Construct with width/height/difficulty (surface size; scale is derived as
+//!   `max(1, height/480)` exactly like `bzg.d()`).
+//! - Drive it with `tick(&mut self, inputs, &mut events)` once per 40 ms frame.
+//! - Every sound/particle/screen-shake trigger the original had arrives as an
+//!   [`Event`]; map them to SFX/FX in the app layer.
+//! - Read `game.gun()`, `game.planes()`, `game.terrain()` etc. for rendering.
+
+use std::collections::HashSet;
+
+use crate::combat::{self, UpgradeLoss};
+use crate::difficulty::{has_water, Difficulty, HARD_RATIO, TICK_MS};
+use crate::entities::{
+    sizes, Body, Bomb, BombKind, Contour, Crate, CrateKind, Effect, FloatText, Gun, Parachute,
+    Plane, Projectile, ProjectileKind, Unit, UnitKind,
+};
+use crate::physics;
+use crate::rng::{scale_for_height, GameRng};
+use crate::terrain::{DigOp, Terrain};
+use crate::waves::{PlaneKind, WavePlanner};
+
+/// Simulation states (`GameStateController.State`). `WaveReady` is transient:
+/// the original enters and leaves it within the same frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Welcome,
+    Playing,
+    WaveReady,
+    GameOver,
+}
+
+/// Everything the original triggered via `bxg` (SoundPool), `bxc` (particles)
+/// or screen effects, emitted per tick for the app layer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// `nextwave.ogg` + "Wave N" text (48 pt at screen center - 60).
+    WaveStart {
+        wave: i32,
+    },
+    /// Wave fully resolved; 40 frames later the next wave starts.
+    WaveComplete {
+        wave: i32,
+    },
+    /// "High Altitude Bomber Detected" (24 pt, 100 frames).
+    BonusWarning,
+    /// Bonus bombs released (nuke/gas split 40/60).
+    BonusBombs {
+        count: i32,
+    },
+    /// Player rocket launch (`rocketlaunch.ogg`).
+    RocketFired {
+        x: f32,
+        y: f32,
+    },
+    /// Chopper/paragunner fire (`gunfire.ogg` for bullets, `rocketlaunch.ogg`
+    /// for rockets).
+    ChopperFired {
+        x: f32,
+        y: f32,
+        rocket: bool,
+    },
+    /// Explosion with radius; kind maps to the matching ogg + particle style.
+    Explosion {
+        x: f32,
+        y: f32,
+        radius: f32,
+        kind: ExplosionKind,
+    },
+    /// Plane fully destroyed: midair fireball (`crash.ogg`) or terrain wreck
+    /// (`crashland.ogg`).
+    PlaneDestroyed {
+        x: f32,
+        y: f32,
+        midair_fireball: bool,
+    },
+    /// Plane caught fire / began crashing (spin + smoke).
+    PlaneCrashStarted {
+        x: f32,
+        y: f32,
+    },
+    /// Wounded pilot ejected (`parachute.ogg` + one-time text).
+    PilotEjected {
+        x: f32,
+        y: f32,
+    },
+    /// Pilot captured (`pilotcapture.ogg`, "Prisoner Exchange - Extra Life!").
+    PilotCaptured {
+        x: f32,
+        y: f32,
+    },
+    /// Any parachuting unit died (`ooh.ogg`).
+    UnitDied {
+        x: f32,
+        y: f32,
+        kind: UnitKind,
+    },
+    /// Gun destroyed (`ooh.ogg`).
+    GunDestroyed {
+        x: f32,
+        y: f32,
+    },
+    /// Gun respawned (initial spawn, death respawn, prisoner exchange).
+    GunRespawned {
+        x: f32,
+        y: f32,
+    },
+    /// Gun fell below the screen (`splash.ogg` + 60-frame sink).
+    GunDrowned {
+        x: f32,
+        y: f32,
+    },
+    /// Supply crate released (plane destroyed / disarmed warhead).
+    CrateDropped {
+        x: f32,
+        y: f32,
+    },
+    /// Crate consumed (`supplycratepickup.ogg`).
+    CratePickup {
+        x: f32,
+        y: f32,
+        kind: CrateKind,
+    },
+    /// Crate present but not consumable (stays on the ground).
+    CrateRejected {
+        x: f32,
+        y: f32,
+        kind: CrateKind,
+    },
+    /// Upgrade lost on respawn (`lost_*` texts).
+    UpgradeLost {
+        loss: UpgradeLoss,
+    },
+    /// Nuke shot mid-air → always disarms ("Disarmed! Get the warhead!").
+    NukeDisarmed {
+        x: f32,
+        y: f32,
+    },
+    /// Disarmed nuke touched → crate spawns 250 px above.
+    NukeWarheadTraded {
+        x: f32,
+        y: f32,
+    },
+    /// Uranium detonation phase 1 (`nuke_part1.ogg`) / phase 2 (`nuke_part2.ogg`).
+    FalloutPhase1 {
+        x: i32,
+        y: i32,
+    },
+    FalloutPhase2 {
+        x: i32,
+        y: i32,
+    },
+    /// Dud bomb fuse tick (`dudbombticking.ogg`, each second).
+    DudBombTick {
+        x: f32,
+        y: f32,
+        seconds_left: i32,
+    },
+    /// Flak plane deflected a bullet (`bombexplosion.ogg` on the hull).
+    FlakDeflect {
+        x: f32,
+        y: f32,
+    },
+    /// Dig gesture finished (`digging.ogg`).
+    DigSound,
+    /// Floating text ("Wave N", bonus warning, in-game hints).
+    FloatingText {
+        text: String,
+        x: f32,
+        y: f32,
+        size: i32,
+        one_time: bool,
+    },
+    /// Game over (`gameover.ogg`); score = completed waves.
+    GameOver {
+        score: i32,
+        wave: i32,
+    },
+    /// Gun jumped (`jump.ogg` was loaded but never played in the original —
+    /// kept silent; emitted so the rebuild may add its own SFX).
+    Jumped {
+        x: f32,
+        y: f32,
+    },
+}
+
+/// Explosion kinds for [`Event::Explosion`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplosionKind {
+    Rocket,
+    Bomb,
+    Napalm,
+    Cluster,
+    Gas,
+    NukeAir,
+    Fragment,
+    Grenade,
+    BulletGround,
+}
+
+/// Player input, distilled from `bzi` gesture handling (§7 of the spec).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Input {
+    /// Tap anywhere → aim + fire rocket at the point.
+    TapFire { x: f32, y: f32 },
+    /// Hold → walk toward the finger (`bwm.a(int)`).
+    Walk { dir: i8 },
+    /// Release → stop walking (`bwm.k()`).
+    WalkStop,
+    /// Swipe → jump with the impulse vector (`bwm.a(float, float)`).
+    Jump { dx: f32, dy: f32 },
+    /// Press on the gun held > 300 ms → dig mode (`bwm.i()`).
+    DigStart { x: f32, y: f32 },
+    /// Drag in dig mode → carve the tunnel path (`GameStateController.a(x1..)`).
+    DigMove { x: f32, y: f32 },
+    /// Release → dig mode off (`bwm.o()`).
+    DigEnd,
+}
+
+/// The complete simulation.
+pub struct GameState {
+    pub width: i32,
+    pub height: i32,
+    pub scale: f32,
+    pub difficulty: Difficulty,
+    pub state: State,
+    pub terrain: Terrain,
+    pub wave: WavePlanner,
+    /// 25 Hz tick counter.
+    pub ticks: u64,
+    /// Remaining gun lives (`Game.o`).
+    pub lives: i32,
+    pub gun: Option<Gun>,
+    pub planes: Vec<Plane>,
+    pub bombs: Vec<Bomb>,
+    pub units: Vec<Unit>,
+    pub effects: Vec<Effect>,
+    pub crates: Vec<Crate>,
+    pub projectiles: Vec<Projectile>,
+    pub texts: Vec<FloatText>,
+    pub fallout: Vec<crate::entities::Fallout>,
+    /// Wave-complete / game-over shared frame counter (`GameStateController.h`).
+    delay_counter: i32,
+    /// One-time floating texts (`bwa` static HashSet; reset per game here).
+    one_time_texts: HashSet<&'static str>,
+    /// RNG stream of the wave system (`buz.a`).
+    wave_rng: GameRng,
+    /// RNG stream of everything else (`bvh.a`).
+    world_rng: GameRng,
+    /// Last dig cursor position for path carving.
+    last_dig_pos: Option<(f32, f32)>,
+}
+
+// Texts (res/values/strings.xml) used by the simulation.
+pub const TXT_PILOT: &str = "Wounded Pilot - Take him Captive!";
+pub const TXT_PARATROOPER: &str = "Paratrooper - beware!";
+pub const TXT_CAPTURE: &str = "Prisoner Exchange - Extra Life!";
+pub const TXT_DISARMED: &str = "Disarmed! Get the warhead!";
+pub const TXT_WARHEAD_TRADED: &str = "Warhead traded on black market!";
+pub const TXT_URANIUM: &str = "Depleted Uranium Polution. Clean before it spreads.";
+pub const TXT_BREATH: &str = "Taking a deep breath";
+
+impl GameState {
+    /// Create the world in `Welcome` state (menu backdrop, no gun yet).
+    pub fn new(width: i32, height: i32, difficulty: Difficulty, seed: i64) -> Self {
+        let (ws, w) = GameRng::split(seed);
+        let mut wave_rng = GameRng::new(ws);
+        let world_rng = GameRng::new(w);
+        let scale = scale_for_height(height as f32);
+        let terrain = Terrain::generate(&mut wave_rng, width, height);
+        Self {
+            width,
+            height,
+            scale,
+            difficulty,
+            state: State::Welcome,
+            terrain,
+            wave: WavePlanner::new(),
+            ticks: 0,
+            lives: combat::START_LIVES,
+            gun: None,
+            planes: Vec::new(),
+            bombs: Vec::new(),
+            units: Vec::new(),
+            effects: Vec::new(),
+            crates: Vec::new(),
+            projectiles: Vec::new(),
+            texts: Vec::new(),
+            fallout: Vec::new(),
+            delay_counter: 0,
+            one_time_texts: HashSet::new(),
+            wave_rng,
+            world_rng,
+            last_dig_pos: None,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Read accessors for rendering
+
+    pub fn gun(&self) -> Option<&Gun> {
+        self.gun.as_ref()
+    }
+
+    pub fn planes(&self) -> &[Plane] {
+        &self.planes
+    }
+
+    pub fn bombs(&self) -> &[Bomb] {
+        &self.bombs
+    }
+
+    pub fn units(&self) -> &[Unit] {
+        &self.units
+    }
+
+    pub fn effects(&self) -> &[Effect] {
+        &self.effects
+    }
+
+    pub fn crates(&self) -> &[Crate] {
+        &self.crates
+    }
+
+    pub fn projectiles(&self) -> &[Projectile] {
+        &self.projectiles
+    }
+
+    pub fn texts(&self) -> &[FloatText] {
+        &self.texts
+    }
+
+    pub fn fallout(&self) -> &[crate::entities::Fallout] {
+        &self.fallout
+    }
+
+    pub fn score(&self) -> i32 {
+        self.wave.wave - 1
+    }
+
+    /// Milliseconds per tick (40 ms → 25 FPS).
+    pub const TICK_MS: u32 = TICK_MS;
+
+    /// `GameStateController.c()` — Generate New Terrain: fresh world, same
+    /// difficulty, still in Welcome.
+    pub fn generate_new_terrain(&mut self, seed: i64) {
+        let (ws, w) = GameRng::split(seed);
+        self.wave_rng = GameRng::new(ws);
+        let mut new_wave_rng = GameRng::new(ws);
+        self.world_rng = GameRng::new(w);
+        self.terrain = Terrain::generate(&mut new_wave_rng, self.width, self.height);
+        self.terrain.set_bottomless(!has_water(self.difficulty));
+    }
+
+    /// `GameStateController.m()/n()/o()` + `v()` — start playing on a fresh
+    /// world with the chosen difficulty (bottomless for Classic). The gun
+    /// spawn and wave-1 events land in `events`.
+    pub fn start_game(&mut self, difficulty: Difficulty, seed: i64, events: &mut Vec<Event>) {
+        self.generate_new_terrain(seed);
+        self.difficulty = difficulty;
+        self.state = State::Playing;
+        self.lives = combat::START_LIVES;
+        self.wave = WavePlanner::new();
+        self.planes.clear();
+        self.bombs.clear();
+        self.units.clear();
+        self.effects.clear();
+        self.crates.clear();
+        self.projectiles.clear();
+        self.texts.clear();
+        self.fallout.clear();
+        self.delay_counter = 0;
+        self.one_time_texts.clear();
+        self.spawn_gun(events);
+        // `buz.b()` → wave 1 + plane spawns.
+        self.advance_wave(events);
+    }
+
+    // ------------------------------------------------------------------
+    // Spawning helpers
+
+    fn scaled(size: (i32, i32)) -> (i32, i32) {
+        // Sizes scale by d(); at 480p they are the source pixels.
+        // The caller applies `scale` explicitly where the original does.
+        size
+    }
+
+    fn spawn_gun(&mut self, events: &mut Vec<Event>) {
+        if self.lives <= 0 {
+            return;
+        }
+        self.lives -= 1;
+        let (w, h) = Self::scaled(sizes::GUN);
+        let (w, h) = (
+            (w as f32 * self.scale).round() as i32,
+            (h as f32 * self.scale).round() as i32,
+        );
+        let mut body = Body::new(
+            self.width as f32 / 2.0 - w as f32 / 2.0,
+            0.0,
+            w,
+            h,
+            Contour::BottomLeft,
+        );
+        body.facing = false;
+        let gun = Gun {
+            body,
+            hp: combat::HP,
+            blink: 100,
+            jumps_left: 2,
+            max_jumps: 2,
+            jump_vx: 0.0,
+            jump_vy: 0.0,
+            airborne: false,
+            walk_vel: 0.0,
+            walk_steps: 0,
+            walking_timed: false,
+            ammo: 1,
+            rockets_in_air: 0,
+            piercing: false,
+            rocket_cooldown: 0,
+            aim: (self.width as f32 / 2.0, self.height as f32),
+            dig_cursor: None,
+            dying: false,
+            drowning: false,
+            anim_ticks: 0,
+        };
+        self.gun = Some(gun);
+        events.push(Event::GunRespawned {
+            x: self.width as f32 / 2.0,
+            y: 0.0,
+        });
+    }
+
+    /// Respawn without consuming a life (prisoner exchange while dead).
+    fn respawn_gun_free(&mut self, events: &mut Vec<Event>) {
+        if self.gun.is_none() {
+            // bzr.c(-2): a fresh gun consumes a life (net zero after the +1).
+            self.spawn_gun(events);
+        } else if let Some(gun) = self.gun.as_mut() {
+            reset_gun(gun, self.width);
+        }
+    }
+
+    pub fn spawn_plane(&mut self, spawn: &crate::waves::PlaneSpawn, _events: &mut Vec<Event>) {
+        let size = match spawn.kind {
+            PlaneKind::Bomber | PlaneKind::NapalmBomber | PlaneKind::ClusterBomber => sizes::PLANE,
+            PlaneKind::Paradropper => sizes::PARADROPPER,
+            PlaneKind::RocketChopper => sizes::CHOPPER_ROCKET,
+            PlaneKind::BulletChopper => sizes::CHOPPER_BULLET,
+            PlaneKind::Supply => sizes::SUPPLY_PLANE,
+        };
+        let (w, h) = (
+            (size.0 as f32 * self.scale).round() as i32,
+            (size.1 as f32 * self.scale).round() as i32,
+        );
+        let mut body = Body::new(spawn.x as f32, spawn.y as f32, w, h, Contour::PlaneInner);
+        body.inset_x = (w as f32 * 0.05).round() as i32;
+        body.inset_y = (h as f32 * 0.2).round() as i32;
+        if spawn.kind == PlaneKind::RocketChopper || spawn.kind == PlaneKind::BulletChopper {
+            body.inset_x = (w as f32 * 0.1).round() as i32;
+            body.inset_y = (h as f32 * 0.3).round() as i32;
+        }
+        body.no_terrain = true;
+        let dir = if (spawn.x as f32) < self.width as f32 / 2.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let (lo, hi) = crate::waves::speed_roll_range(spawn.kind);
+        let roll = self.world_rng.next_int_bounded(hi - lo) + lo;
+        let mut speed = self.difficulty.speed_ratio() * roll as f32;
+        if spawn.stars.fast {
+            speed *= 1.6;
+        }
+        if spawn.kind == PlaneKind::Supply {
+            speed = self.difficulty.speed_ratio() * 14.0;
+        }
+        let interval = crate::waves::drop_interval(
+            crate::waves::base_drop_interval(spawn.kind),
+            spawn.stars.firerate,
+        );
+        let plane = Plane {
+            body,
+            kind: spawn.kind,
+            stars: spawn.stars,
+            dir,
+            speed,
+            fire_timer: self.world_rng.next_int_bounded(interval.max(1)) * 2,
+            interval,
+            crashing: false,
+            on_fire: false,
+            crash_spin: 0.0,
+            crash_grow: 1.0,
+            crash_drift: 0.0,
+            flak_cooldown: 0,
+            hovering: false,
+            hover_ticks: 0,
+            bob_vel: 0.0,
+            bob_timer: 0,
+            aim_jitter: if spawn.kind == PlaneKind::RocketChopper {
+                25
+            } else {
+                80
+            },
+            has_crate: spawn.supply,
+        };
+        self.planes.push(plane);
+    }
+
+    /// Spawn a bomb (test/app hook).
+    pub fn spawn_bomb(&mut self, kind: BombKind, x: f32, y: f32, scale: f32) {
+        let (bw, bh) = if matches!(kind, BombKind::Gas | BombKind::Nuke) {
+            sizes::BIG_BOMB
+        } else {
+            sizes::BOMB
+        };
+        let (w, h) = (
+            (bw as f32 * self.scale * scale).round() as i32,
+            (bh as f32 * self.scale * scale).round() as i32,
+        );
+        // 1/80 dud roll (`bvh.a(80) == 0`); gas and nuke never dud at spawn.
+        let dud = !matches!(kind, BombKind::Gas | BombKind::Nuke)
+            && self.world_rng.next_int_bounded(80) == 0;
+        let speed = match kind {
+            BombKind::Gas | BombKind::Nuke => self.difficulty.speed_ratio() * 18.0,
+            _ => self.difficulty.speed_ratio() * 30.0,
+        };
+        let bomb = Bomb {
+            body: Body::new(x, y, w, h, Contour::VerticalEdge),
+            kind,
+            dud,
+            fuse_started: false,
+            fuse_ticks: combat::DUD_FUSE_TICKS,
+            spin: -1.5,
+            speed,
+            disarmed: false,
+        };
+        self.bombs.push(bomb);
+    }
+
+    /// Spawn a parachuting unit (test/app hook).
+    pub fn spawn_parachute_unit(
+        &mut self,
+        kind: UnitKind,
+        x: f32,
+        y: f32,
+        events: &mut Vec<Event>,
+    ) {
+        let (w, h) = (
+            (sizes::GUN.0 as f32 * self.scale).round() as i32,
+            (sizes::GUN.1 as f32 * self.scale).round() as i32,
+        );
+        let mut unit = Unit {
+            body: Body::new(x, y, w, h, Contour::BottomLeft),
+            kind,
+            hp: combat::HP,
+            poisoned: false,
+            parachute: None,
+            drift: 0.0,
+            drift_timer: 0,
+            freefall: 0.0,
+            dead_anim: 0,
+            dying: false,
+            drowning: false,
+            chase_speed: 0.0,
+            anim_ticks: 0,
+        };
+        if kind == UnitKind::GasCarrier {
+            unit.chase_speed = self.world_rng.next_float() / 6.0 + 0.15;
+        }
+        // Attach a parachute (`bwj`), hanging below its center.
+        let (pw, ph) = (
+            (sizes::PARACHUTE.0 as f32 * self.scale).round() as i32,
+            (sizes::PARACHUTE.1 as f32 * self.scale).round() as i32,
+        );
+        let parachute = Parachute {
+            body: Body::new(
+                x - pw as f32 / 2.0 + w as f32 / 2.0,
+                y - ph as f32,
+                pw,
+                ph,
+                Contour::BottomLeft,
+            ),
+            drift: 0.0,
+        };
+        unit.parachute = Some(parachute);
+        self.units.push(unit);
+        self.world_rng_x(1); // parachute.ogg is sound-only
+        events.push(Event::PilotEjected { x, y });
+        if kind == UnitKind::Pilot {
+            self.one_time_text(TXT_PILOT, x, y, 12, events);
+        } else if kind == UnitKind::GasCarrier {
+            self.one_time_text(TXT_PARATROOPER, x, y, 12, events);
+        }
+    }
+
+    /// Placeholder for sounds with no RNG side effects (kept for parity of
+    /// event ordering); does nothing today.
+    fn world_rng_x(&mut self, _n: u32) {}
+
+    pub fn one_time_text(
+        &mut self,
+        text: &'static str,
+        x: f32,
+        y: f32,
+        size: i32,
+        events: &mut Vec<Event>,
+    ) {
+        if self.one_time_texts.insert(text) {
+            self.texts.push(FloatText {
+                text: text.to_string(),
+                x,
+                y,
+                size,
+                ticks: 100,
+            });
+            events.push(Event::FloatingText {
+                text: text.to_string(),
+                x,
+                y,
+                size,
+                one_time: true,
+            });
+        }
+    }
+
+    fn show_text(&mut self, text: &str, x: f32, y: f32, size: i32, events: &mut Vec<Event>) {
+        self.texts.push(FloatText {
+            text: text.to_string(),
+            x,
+            y,
+            size,
+            ticks: 100,
+        });
+        events.push(Event::FloatingText {
+            text: text.to_string(),
+            x,
+            y,
+            size,
+            one_time: false,
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Wave flow
+
+    fn advance_wave(&mut self, events: &mut Vec<Event>) {
+        let terrain_top = self.terrain.highest_row();
+        let plan = self.wave.next(
+            &mut self.wave_rng,
+            &mut self.world_rng,
+            self.width,
+            self.height,
+            terrain_top,
+            self.scale,
+            self.difficulty == Difficulty::Easy,
+        );
+        if plan.bonus_text {
+            events.push(Event::BonusWarning);
+            self.show_text(
+                "High Altitude Bomber Detected",
+                self.width as f32 / 2.0,
+                self.height as f32 / 2.0 - 60.0,
+                24,
+                events,
+            );
+            return;
+        }
+        if !plan.bonus_bombs.is_empty() {
+            events.push(Event::BonusBombs {
+                count: plan.bonus_bombs.len() as i32,
+            });
+            for (x, y, is_nuke) in plan.bonus_bombs {
+                let kind = if is_nuke {
+                    BombKind::Nuke
+                } else {
+                    BombKind::Gas
+                };
+                self.spawn_bomb(kind, x as f32, y as f32, 0.8);
+            }
+            return;
+        }
+        events.push(Event::WaveStart { wave: plan.wave });
+        self.show_text(
+            &format!("Wave {}", plan.wave),
+            self.width as f32 / 2.0,
+            self.height as f32 / 2.0 - 60.0,
+            48,
+            events,
+        );
+        for spawn in &plan.planes {
+            self.spawn_plane(spawn, events);
+        }
+        if self.wave.wants_supply_plane() {
+            let supply = self.wave.spawn_supply_plane(
+                &mut self.world_rng,
+                plan.wave,
+                self.width,
+                self.height,
+                terrain_top,
+                self.scale,
+            );
+            self.spawn_plane(&supply, events);
+        }
+    }
+
+    /// `Game.m()` — wave completion blocked by armed nukes, gas bombs or fallout.
+    fn has_blocking_bombs(&self) -> bool {
+        self.bombs
+            .iter()
+            .any(|b| matches!(b.kind, BombKind::Gas) || (b.kind == BombKind::Nuke && !b.disarmed))
+            || !self.fallout.is_empty()
+    }
+
+    fn game_over(&mut self, events: &mut Vec<Event>) {
+        self.state = State::GameOver;
+        let score = self.score();
+        events.push(Event::GameOver {
+            score,
+            wave: self.wave.wave,
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // The tick
+
+    /// One deterministic 25 Hz step. `inputs` are processed first (dispatch of
+    /// queued touches, `GameUiController.o()`), then the world updates.
+    pub fn tick(&mut self, inputs: &[Input], events: &mut Vec<Event>) {
+        self.ticks += 1;
+        match self.state {
+            State::Welcome | State::GameOver => {
+                // 10 FPS menus: the world is static; texts still age so the
+                // menu backdrop matches the original's dim overlay behavior.
+                self.update_texts(events);
+                return;
+            }
+            State::WaveReady | State::Playing => {}
+        }
+        for input in inputs {
+            self.handle_input(input, events);
+        }
+        self.update_gun(events);
+        self.update_units(events);
+        self.update_planes(events);
+        self.update_bombs(events);
+        self.update_effects(events);
+        self.update_projectiles(events);
+        self.update_crates(events);
+        self.update_fallout(events);
+        self.update_parachutes(events);
+        self.update_texts(events);
+        self.sweep_dead();
+        self.terrain.recompute_highest();
+        // Bonus announcement lifetime (`bwa` 100 frames).
+        if self.wave.bonus_text_alive_ticks > 0 {
+            self.wave.bonus_text_alive_ticks -= 1;
+        }
+        // Wave completion + game over (`GameStateController.w()`), sharing one
+        // 40-frame counter exactly like the original.
+        if self.state != State::Playing {
+            return;
+        }
+        if self.wave.planes_resolved() && !self.has_blocking_bombs() {
+            let prev = self.delay_counter;
+            self.delay_counter += 1;
+            if prev >= combat::STATE_DELAY_FRAMES {
+                self.delay_counter = 0;
+                events.push(Event::WaveComplete {
+                    wave: self.wave.wave,
+                });
+                self.advance_wave(events);
+            }
+        }
+        if self.gun.is_none() {
+            let prev = self.delay_counter;
+            self.delay_counter += 1;
+            if prev >= combat::STATE_DELAY_FRAMES {
+                self.delay_counter = 0;
+                self.game_over(events);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Input
+
+    /// Process one input command without ticking (test/app hook; `tick` also feeds this).
+    pub fn handle_input(&mut self, input: &Input, events: &mut Vec<Event>) {
+        {
+            let Some(gun) = self.gun.as_mut() else {
+                return;
+            };
+            if gun.dying || gun.drowning {
+                return;
+            }
+            match input {
+                Input::TapFire { x, y } => {
+                    gun.aim = (*x, *y);
+                    if !gun.airborne {
+                        gun.body.facing = *x < gun.body.x + gun.body.w as f32 / 2.0;
+                    }
+                }
+                Input::Walk { dir } => {
+                    gun.walk_vel = if *dir < 0 {
+                        -combat::WALK_SPEED
+                    } else {
+                        combat::WALK_SPEED
+                    };
+                    gun.body.facing = gun.walk_vel < 0.0;
+                    gun.walking_timed = false;
+                }
+                Input::WalkStop => {
+                    gun.walk_vel = 0.0;
+                    gun.walking_timed = false;
+                }
+                Input::Jump { dx, dy } => {
+                    let (gx, gy) = gun.body.center();
+                    if gun.jumps_left > 0 {
+                        // `bwm.l()`: cancel walk; airborne jumps clamp fall speed.
+                        gun.walk_vel = 0.0;
+                        if gun.airborne {
+                            gun.jump_vy = gun.jump_vy.max(-2.25);
+                        }
+                        gun.body.facing = *dx < 0.0;
+                        gun.airborne = true;
+                        gun.jumps_left -= 1;
+                        let last = gun.jumps_left == 0;
+                        let (vx, vy) = physics::jump_impulse(*dx, *dy, last);
+                        gun.jump_vx = vx;
+                        gun.jump_vy = vy;
+                        events.push(Event::Jumped { x: gx, y: gy });
+                    }
+                }
+                Input::DigStart { x, y } => {
+                    gun.dig_cursor = Some((*x, *y));
+                }
+                Input::DigMove { x, y } => {
+                    if gun.dig_cursor.is_none() {
+                        return;
+                    }
+                    let (gx, gy) = gun.body.center();
+                    // Moving > 110 px from the gun cancels dig mode.
+                    let dx = *x - gx;
+                    let dy = *y - gy;
+                    if dx * dx + dy * dy > 110.0 * 110.0 * self.scale * self.scale {
+                        gun.dig_cursor = None;
+                        return;
+                    }
+                    gun.aim = (*x, *y);
+                }
+                Input::DigEnd => {
+                    if gun.dig_cursor.take().is_some() {
+                        events.push(Event::DigSound);
+                    }
+                }
+            }
+        }
+        // Post-command side effects that need `&mut self`.
+        match input {
+            Input::TapFire { .. } => self.fire_rocket(events),
+            Input::DigStart { x, y } => {
+                self.last_dig_pos = Some((*x, *y));
+            }
+            Input::DigMove { x, y } => {
+                if self.gun.as_ref().is_some_and(|g| g.dig_cursor.is_some()) {
+                    if let Some((lx, ly)) = self.last_dig_pos {
+                        self.carve_dig_path(lx, ly, *x, *y);
+                    }
+                    self.last_dig_pos = Some((*x, *y));
+                }
+            }
+            Input::DigEnd => {
+                self.last_dig_pos = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// `GameStateController.a(x1, y1, x2, y2)` — carve along the segment in
+    /// `4*d()` steps, each a `4*d()`-radius carve without loose removal.
+    fn carve_dig_path(&mut self, x1: f32, y1: f32, x2: f32, y2: f32) {
+        let step = combat::DIG_PATH_STEP * self.scale;
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len == 0.0 {
+            return;
+        }
+        let mut t = 0.0;
+        while t < len {
+            let px = x1 + dx * (t / len);
+            let py = y1 + dy * (t / len);
+            self.terrain.dig_path_step(px as i32, py as i32);
+            t += step;
+        }
+        self.terrain.dig_path_step(x2 as i32, y2 as i32);
+    }
+
+    /// `RocketLauncher.e()` — fire when ammo remains and cooldown elapsed.
+    fn fire_rocket(&mut self, events: &mut Vec<Event>) {
+        let Some(gun) = self.gun.as_ref() else {
+            return;
+        };
+        if gun.dying || gun.drowning || gun.rocket_cooldown > 0 || gun.rockets_in_air >= gun.ammo {
+            return;
+        }
+        let gun = self.gun.as_mut().unwrap();
+        gun.rockets_in_air += 1;
+        gun.rocket_cooldown = combat::ROCKET_COOLDOWN_TICKS;
+        // Launcher sits at the gun's top-center; rocket spawns 4 px below it.
+        let lx = gun.body.x + gun.body.w as f32 / 2.0;
+        let ly = gun.body.y + gun.body.h as f32 / 15.0 + 4.0;
+        let (tx, ty) = gun.aim;
+        let (w, h) = (
+            (sizes::ROCKET.0 as f32 * self.scale).round() as i32,
+            (sizes::ROCKET.1 as f32 * self.scale).round() as i32,
+        );
+        let dx = tx - lx;
+        let dy = ty - ly;
+        let len = (dx * dx + dy * dy).sqrt().max(0.001);
+        // Per-frame displacement = dir · f5² · 10 · d() with f5 = 6·f().
+        let f5 = HARD_RATIO * 6.0;
+        let speed = f5 * f5 * 10.0 * self.scale;
+        let projectile = Projectile {
+            body: Body::new(
+                lx - w as f32 / 2.0,
+                ly - h as f32 / 2.0,
+                w,
+                h,
+                Contour::Nose,
+            ),
+            kind: ProjectileKind::PlayerRocket {
+                piercing: gun.piercing,
+            },
+            vx: dx / len * speed,
+            vy: dy / len * speed,
+            radius: (combat::PLAYER_ROCKET_RADIUS * self.scale) as i32,
+            shooter: None,
+        };
+        let (px, py) = (lx, ly);
+        self.projectiles.push(projectile);
+        events.push(Event::RocketFired { x: px, y: py });
+    }
+
+    // ------------------------------------------------------------------
+    // Gun
+
+    fn update_gun(&mut self, events: &mut Vec<Event>) {
+        let Some(gun) = self.gun.as_mut() else {
+            return;
+        };
+        if gun.rocket_cooldown > 0 {
+            gun.rocket_cooldown -= 1;
+        }
+        if gun.dying {
+            gun.anim_ticks += 1;
+            if gun.anim_ticks >= combat::DEATH_ANIM_FRAMES {
+                // `bwm.j()`
+                if self.lives > 0 {
+                    self.lives -= 1;
+                    let mut evs = Vec::new();
+                    self.respawn_gun_free(&mut evs);
+                    events.extend(evs);
+                } else {
+                    events.push(Event::GunDestroyed {
+                        x: gun.body.center().0,
+                        y: gun.body.center().1,
+                    });
+                    self.gun = None;
+                }
+            }
+            return;
+        }
+        if gun.drowning {
+            gun.anim_ticks += 1;
+            gun.body.y += 1.0 * self.scale;
+            if gun.anim_ticks >= combat::DROWN_FRAMES {
+                if self.lives > 0 {
+                    self.lives -= 1;
+                    self.respawn_gun_free(&mut Vec::new());
+                } else {
+                    self.gun = None;
+                }
+            }
+            return;
+        }
+        // hp regen (`bwt.d()`).
+        if gun.hp < combat::HP {
+            gun.hp += 1;
+        }
+        if gun.blink > 0 {
+            gun.blink -= 1;
+        }
+        let depth = combat::SURFACE_SEARCH_DEPTH;
+        if gun.airborne {
+            // `bwm.O()` — jump integration.
+            let iy = physics::move_vertical(&self.terrain, &mut gun.body, gun.jump_vy * self.scale);
+            let ix = physics::move_walking(
+                &self.terrain,
+                &mut gun.body,
+                gun.jump_vx * self.scale,
+                depth,
+            );
+            if (ix != 2 && iy != 2) || (iy != 2 && gun.jump_vy > 0.0) {
+                gun.airborne = false;
+                gun.jumps_left = gun.max_jumps.min(2);
+                return;
+            }
+            gun.jump_vx = physics::decay_axis(gun.jump_vx);
+            gun.jump_vy = physics::decay_axis(gun.jump_vy);
+            gun.jump_vy += if iy == 2 {
+                combat::JUMP_GRAVITY_FREE
+            } else {
+                combat::JUMP_GRAVITY_BLOCKED
+            };
+        } else {
+            // Grounded: gravity pull, walk.
+            gun.jump_vy = gun.jump_vy.min(combat::MAX_FALL_SPEED) + 0.0;
+            let vy = (gun.jump_vy + 0.2).min(combat::MAX_FALL_SPEED);
+            gun.jump_vy = vy;
+            match physics::move_vertical(&self.terrain, &mut gun.body, vy * self.scale) {
+                0 => {
+                    gun.jumps_left = gun.max_jumps.min(2);
+                    gun.jump_vy = 1.0;
+                }
+                1 if gun.body.y >= self.terrain.height as f32 && has_water(self.difficulty) => {
+                    // Drown (`bwm.d()` case 1 → `K()`).
+                    gun.drowning = true;
+                    gun.anim_ticks = 0;
+                    let (gx, gy) = gun.body.center();
+                    events.push(Event::GunDrowned { x: gx, y: gy });
+                    return;
+                }
+                _ => {}
+            }
+            if gun.walk_vel != 0.0 {
+                physics::move_walking(
+                    &self.terrain,
+                    &mut gun.body,
+                    gun.walk_vel * HARD_RATIO * 15.0 * self.scale,
+                    depth,
+                );
+                if gun.walking_timed {
+                    gun.walk_steps -= 1;
+                    if gun.walk_steps == 0 {
+                        gun.walk_vel = 0.0;
+                        gun.walking_timed = false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Kill the gun instantly (`bwt.g()` → death anim).
+    fn kill_gun(&mut self, events: &mut Vec<Event>) {
+        let Some(gun) = self.gun.as_mut() else {
+            return;
+        };
+        if gun.dying || gun.drowning {
+            return;
+        }
+        gun.dying = true;
+        gun.anim_ticks = 0;
+        gun.dig_cursor = None;
+        let (gx, gy) = gun.body.center();
+        events.push(Event::Explosion {
+            x: gx,
+            y: gy,
+            radius: 20.0 * self.scale,
+            kind: ExplosionKind::Bomb,
+        });
+    }
+
+    fn poison_gun(&mut self, events: &mut Vec<Event>) {
+        let Some(gun) = self.gun.as_mut() else {
+            return;
+        };
+        if gun.dying || gun.drowning {
+            return;
+        }
+        if gun.hp == 0 {
+            self.kill_gun(events);
+        } else {
+            gun.hp -= 1;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Parachuting units
+
+    fn nearest_gun_x(&self) -> Option<f32> {
+        self.gun
+            .as_ref()
+            .filter(|g| !g.dying && !g.drowning)
+            .map(|g| g.body.center().0)
+    }
+
+    fn update_units(&mut self, events: &mut Vec<Event>) {
+        let unit_count = self.units.len();
+        for i in 0..unit_count {
+            let mut just_died: Option<(f32, f32, UnitKind)> = None;
+            let mut attached = false;
+            let gun_x = self.nearest_gun_x();
+            {
+                let Some(unit) = self.units.get_mut(i) else {
+                    continue;
+                };
+                if unit.dying || unit.drowning {
+                    continue;
+                }
+                // hp regen / poison (`bwt.d()`).
+                if unit.poisoned {
+                    unit.poisoned = false;
+                    if unit.hp == 0 {
+                        let (x, y) = unit.body.center();
+                        just_died = Some((x, y, unit.kind));
+                    } else {
+                        unit.hp -= 1;
+                    }
+                } else if unit.hp < combat::HP {
+                    unit.hp += 1;
+                }
+                if just_died.is_none() {
+                    // Drift re-roll (`bvu.a()` / overrides), every 150 frames.
+                    unit.drift_timer += 1;
+                    if unit.drift_timer >= combat::DRIFT_REROLL_DIVISOR
+                        || self
+                            .world_rng
+                            .next_int_bounded(combat::DRIFT_REROLL_DIVISOR)
+                            == 0
+                    {
+                        unit.drift_timer = 0;
+                        let kind = unit.kind;
+                        match kind {
+                            UnitKind::Pilot => {
+                                unit.drift = (self.world_rng.next_int_bounded(5) - 2) as f32 / 10.0;
+                            }
+                            UnitKind::DudCarrier => {
+                                unit.drift =
+                                    ((self.world_rng.next_int_bounded(5) - 2) * 2) as f32 / 10.0;
+                            }
+                            UnitKind::GasCarrier => {
+                                let (ux, _) = unit.body.center();
+                                unit.drift = match gun_x {
+                                    None => 0.0,
+                                    Some(gxx) => {
+                                        if gxx < ux {
+                                            -unit.chase_speed
+                                        } else {
+                                            unit.chase_speed
+                                        }
+                                    }
+                                };
+                            }
+                        }
+                    }
+                    // Attached units are moved by the parachute (`update_parachutes`).
+                    if unit.parachute.is_some() {
+                        attached = true;
+                    } else {
+                        // Freefall / standing (`bvu.d()`).
+                        if unit.freefall <= combat::FREEFALL_DEATH_FRAMES {
+                            physics::move_horizontal(
+                                &self.terrain,
+                                &mut unit.body,
+                                unit.drift * self.scale,
+                            );
+                        }
+                        let fall = 2.0 * self.difficulty.speed_ratio() * 30.0 * self.scale;
+                        match physics::move_vertical(&self.terrain, &mut unit.body, fall) {
+                            0 => {
+                                if unit.freefall > combat::FREEFALL_DEATH_FRAMES {
+                                    let (x, y) = unit.body.center();
+                                    just_died = Some((x, y, unit.kind));
+                                } else {
+                                    unit.freefall = 0.0;
+                                }
+                            }
+                            1 => {
+                                // Below screen: silently removed (`bvu.d()` case 1).
+                                let (x, y) = unit.body.center();
+                                just_died = Some((x, y, unit.kind));
+                            }
+                            _ => {}
+                        }
+                        if just_died.is_none() {
+                            unit.freefall += 1.0;
+                            if unit.kind == UnitKind::GasCarrier
+                                && self
+                                    .world_rng
+                                    .next_int_bounded(combat::GAS_CARRIER_BLOOD_DIVISOR)
+                                    == 0
+                            {
+                                // blood particles — app layer only
+                            }
+                        }
+                    }
+                }
+                if just_died.is_some() {
+                    kill_unit_mark(unit);
+                }
+            }
+            if let Some((x, y, kind)) = just_died {
+                events.push(Event::UnitDied { x, y, kind });
+                continue;
+            }
+            if !attached {
+                self.unit_touch_checks(i, events);
+            }
+            if self.units[i].kind == UnitKind::DudCarrier && !self.units[i].dying {
+                self.paragunner_fire(i, events);
+            }
+        }
+    }
+
+    /// Gun-touch resolution for one unit (test hook; runs inside `tick`).
+    pub fn unit_touch_checks(&mut self, index: usize, events: &mut Vec<Event>) {
+        let (unit_kind, ux, uy, intersects) = {
+            let Some(gun) = self.gun.as_ref() else {
+                return;
+            };
+            if gun.dying || gun.drowning {
+                return;
+            }
+            let unit = &self.units[index];
+            (
+                unit.kind,
+                unit.body.center().0,
+                unit.body.center().1,
+                unit.body.intersects(&gun.body),
+            )
+        };
+        if !intersects {
+            return;
+        }
+        match combat::unit_touch(unit_kind) {
+            combat::UnitTouch::Capture => {
+                // `bvu.a(bwt)`: remove unit, +1 life, respawn gun if dead.
+                kill_unit_mark(&mut self.units[index]);
+                self.lives += 1;
+                events.push(Event::PilotCaptured { x: ux, y: uy });
+                self.show_text(TXT_CAPTURE, ux, uy, 12, events);
+                let mut evs = Vec::new();
+                self.respawn_gun_free(&mut evs);
+                events.extend(evs);
+            }
+            combat::UnitTouch::KillGun => {
+                self.kill_gun(events);
+            }
+            combat::UnitTouch::Harmless => {}
+        }
+    }
+
+    fn paragunner_fire(&mut self, index: usize, events: &mut Vec<Event>) {
+        let action = combat::paragunner_action(&mut self.world_rng);
+        if action == combat::ParagunnerAction::None {
+            return;
+        }
+        let Some(gx) = self.nearest_gun_x() else {
+            return;
+        };
+        let Some(unit) = self.units.get(index) else {
+            return;
+        };
+        let (ux, uy) = unit.body.center();
+        if action == combat::ParagunnerAction::Grenade {
+            let angle = self.world_rng.next_float() * std::f32::consts::TAU;
+            let magnitude = (self.world_rng.next_float() * 1.5 + 3.0) * 0.75;
+            let mut vx = angle.cos() * magnitude;
+            let vy = angle.sin() * magnitude;
+            if gx < ux {
+                if vx > 0.0 {
+                    vx = -vx;
+                }
+            } else if vx < 0.0 {
+                vx = -vx;
+            }
+            let (w, h) = (
+                (sizes::GRENADE.0 as f32 * self.scale * 0.75).round() as i32,
+                (sizes::GRENADE.1 as f32 * self.scale * 0.75).round() as i32,
+            );
+            self.effects.push(Effect::Grenade {
+                body: Body::new(
+                    ux - w as f32 / 2.0,
+                    uy - h as f32 / 2.0,
+                    w,
+                    h,
+                    Contour::BottomEdge,
+                ),
+                vx,
+                vy,
+                fuse: combat::GRENADE_FUSE_TICKS,
+                restitution: 2.0,
+            });
+        } else {
+            // Rocket aimed at the gun ± 22 px (`bxe.a()` uses `bvh.b(45)`).
+            let tx = gx + self.world_rng.next_bounded_centered(45) as f32;
+            let ty = self.gun.as_ref().map(|g| g.body.center().1).unwrap_or(0.0)
+                + self.world_rng.next_bounded_centered(45) as f32;
+            self.spawn_enemy_bullet(ux, uy, tx, ty, ProjectileKind::ChopperBullet, Some(index));
+        }
+        events.push(Event::ChopperFired {
+            x: ux,
+            y: uy,
+            rocket: false,
+        });
+    }
+
+    fn kill_unit(&mut self, index: usize, events: &mut Vec<Event>) {
+        let Some(unit) = self.units.get_mut(index) else {
+            return;
+        };
+        if unit.dying {
+            return;
+        }
+        let (ux, uy) = unit.body.center();
+        let kind = unit.kind;
+        kill_unit_mark(unit);
+        events.push(Event::UnitDied { x: ux, y: uy, kind });
+    }
+
+    // ------------------------------------------------------------------
+    // Parachutes (misc list `bwj`)
+
+    fn update_parachutes(&mut self, _events: &mut Vec<Event>) {
+        for i in 0..self.units.len() {
+            let Some(unit) = self.units.get_mut(i) else {
+                continue;
+            };
+            let Some(parachute) = unit.parachute.as_mut() else {
+                continue;
+            };
+            if unit.dying {
+                continue;
+            }
+            // `bwj.d()`: drift re-roll 1/10 per frame, slow descent, detach on
+            // rocket/bullet/bomb hits.
+            if self.world_rng.next_int_bounded(10) == 0 {
+                parachute.drift = (self.world_rng.next_int_bounded(5) - 2) as f32 / 10.0;
+            }
+            let fall = 0.3 * self.difficulty.speed_ratio() * 30.0 * self.scale;
+            let r =
+                physics::move_vertical_aggressive(&self.terrain, &mut parachute.body, fall, false);
+            if r == 1 {
+                parachute.body.y -= fall; // keep the pair on-screen
+            }
+            physics::move_horizontal(
+                &self.terrain,
+                &mut parachute.body,
+                parachute.drift * self.scale,
+            );
+            // Reposition the rider under the parachute center.
+            let (px, py) = parachute.body.center();
+            let (uw, uh) = (unit.body.w, unit.body.h);
+            unit.body.x = px - uw as f32 / 2.0;
+            unit.body.y = py + parachute.body.h as f32 / 2.0 - uh as f32 / 2.0;
+            // Shot-off parachute: player rocket, chopper rocket, or any bomb.
+            let hit = self.projectiles.iter().any(|p| {
+                matches!(
+                    p.kind,
+                    ProjectileKind::PlayerRocket { .. } | ProjectileKind::ChopperRocket
+                ) && p.body.intersects(&parachute.body)
+            }) || self
+                .bombs
+                .iter()
+                .any(|b| b.body.intersects(&parachute.body));
+            if hit {
+                // `bwj.a()`: detach the rider, pop the parachute.
+                if let Some(unit) = self.units.get_mut(i) {
+                    unit.parachute = None;
+                }
+                // The rider keeps its position and starts freefalling.
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Planes
+
+    fn update_planes(&mut self, events: &mut Vec<Event>) {
+        let count = self.planes.len();
+        for i in 0..count {
+            // Crashing planes are handled in their own pass below.
+            if self.planes[i].crashing {
+                continue;
+            }
+            let mut touch_gun = false;
+            let plane_kind;
+            let mut should_drop = false;
+            {
+                let Some(plane) = self.planes.get_mut(i) else {
+                    continue;
+                };
+                // `bvk.e()` — plane touching the gun kills it.
+                if let Some(gun) = self.gun.as_ref() {
+                    if !gun.dying && !gun.drowning && plane.body.intersects(&gun.body) {
+                        touch_gun = true;
+                    }
+                }
+                if plane.flak_cooldown > 0 {
+                    plane.flak_cooldown -= 1;
+                }
+                // Fly.
+                let r = physics::move_horizontal(
+                    &self.terrain,
+                    &mut plane.body,
+                    plane.dir * plane.speed * self.scale,
+                );
+                plane_kind = Some(plane.kind);
+                if plane.kind == PlaneKind::Supply {
+                    if r == 1 {
+                        // Leaves the screen without dropping (`bxa.h()`).
+                        plane.crashing = true;
+                        plane.on_fire = false;
+                        plane.crash_spin = f32::NEG_INFINITY; // removal marker
+                    }
+                } else if !matches!(
+                    plane.kind,
+                    PlaneKind::RocketChopper | PlaneKind::BulletChopper
+                ) {
+                    // Transports bounce at the screen edges (`bwl.d()`).
+                    let left = plane.body.x;
+                    if left > self.width as f32 + 100.0 && plane.dir > 0.0 {
+                        plane.dir = -plane.dir;
+                        plane.body.facing = true;
+                    } else if left < -100.0 - plane.body.w as f32 && plane.dir < 0.0 {
+                        plane.dir = -plane.dir;
+                        plane.body.facing = false;
+                    }
+                    // Drop bombs while over the screen.
+                    if plane.body.x >= 0.0
+                        && plane.body.x + plane.body.w as f32 <= self.width as f32
+                    {
+                        plane.fire_timer -= 1;
+                        if plane.fire_timer <= 0 {
+                            plane.fire_timer =
+                                self.world_rng.next_int_bounded(plane.interval.max(1)) * 2;
+                            should_drop = true;
+                        }
+                    }
+                }
+            }
+            if touch_gun {
+                self.kill_gun(events);
+            }
+            if should_drop {
+                self.plane_drops_payload(i, events);
+            }
+            if matches!(
+                plane_kind,
+                Some(PlaneKind::RocketChopper | PlaneKind::BulletChopper)
+            ) {
+                self.update_chopper(i, events);
+            }
+        }
+        // Crashing planes (spin + terrain impact) run after flight updates.
+        let crashing: Vec<usize> = (0..self.planes.len())
+            .filter(|&i| self.planes[i].crashing && self.planes[i].crash_spin != f32::NEG_INFINITY)
+            .collect();
+        for i in crashing {
+            self.update_crashing_plane(i, events);
+        }
+        // Supply planes that left the screen are removed silently.
+        self.planes.retain(|p| p.crash_spin != f32::NEG_INFINITY);
+    }
+
+    fn plane_drops_payload(&mut self, index: usize, events: &mut Vec<Event>) {
+        let (kind, cx, cy) = {
+            let Some(plane) = self.planes.get(index) else {
+                return;
+            };
+            let (cx, cy) = plane.body.center();
+            (plane.kind, cx, cy)
+        };
+        match kind {
+            PlaneKind::Bomber => self.spawn_bomb(BombKind::Regular, cx, cy, 1.0),
+            PlaneKind::NapalmBomber => self.spawn_bomb(BombKind::Napalm, cx, cy, 1.0),
+            PlaneKind::ClusterBomber => self.spawn_bomb(BombKind::Cluster, cx, cy, 1.0),
+            PlaneKind::Paradropper => {
+                let kind = combat::paradropper_payload(&mut self.world_rng);
+                self.spawn_parachute_unit(kind, cx, cy, events);
+            }
+            _ => {}
+        }
+    }
+
+    fn update_chopper(&mut self, index: usize, events: &mut Vec<Event>) {
+        let width = self.width as f32;
+        let mut should_fire = false;
+        {
+            let Some(plane) = self.planes.get_mut(index) else {
+                return;
+            };
+            if plane.crashing {
+                return;
+            }
+            if !plane.hovering {
+                // Edge checks (`bvz.d()`).
+                let left = plane.body.x;
+                let hover = self
+                    .gun
+                    .as_ref()
+                    .map(|g| !g.dying && !g.drowning)
+                    .unwrap_or(false);
+                if left + plane.body.w as f32 >= width && plane.dir > 0.0 {
+                    plane.hovering = hover;
+                    plane.hover_ticks = 100;
+                    plane.dir = -plane.dir;
+                    plane.body.facing = true;
+                } else if left <= 0.0 && plane.dir < 0.0 {
+                    plane.hovering = hover;
+                    plane.hover_ticks = 100;
+                    plane.dir = -plane.dir;
+                    plane.body.facing = false;
+                }
+                return;
+            }
+            // Hovering (`bvz.L()`).
+            plane.hover_ticks -= 1;
+            if plane.hover_ticks >= 30 {
+                plane.bob_timer += 1;
+                if plane.bob_timer % 10 == 0 {
+                    plane.bob_vel = (self.world_rng.next_int_bounded(3) - 1) as f32 / 1.5;
+                }
+                let top = plane.body.y;
+                let bottom = plane.body.bottom();
+                let allow = (plane.bob_vel < 0.0
+                    || bottom + plane.bob_vel < self.terrain.highest_row() as f32)
+                    && (plane.bob_vel > 0.0 || top + plane.bob_vel > 0.0);
+                if allow {
+                    physics::move_vertical(
+                        &self.terrain,
+                        &mut plane.body,
+                        plane.bob_vel * self.scale,
+                    );
+                }
+            } else if plane.hover_ticks > 0 {
+                plane.fire_timer -= 1;
+                if plane.fire_timer <= 0 {
+                    plane.fire_timer = self.world_rng.next_int_bounded(plane.interval.max(1)) * 2;
+                    should_fire = true;
+                }
+            }
+            if plane.hover_ticks == 0 {
+                plane.hovering = false;
+            }
+        }
+        if should_fire {
+            self.chopper_fire(index, events);
+        }
+    }
+
+    fn chopper_fire(&mut self, index: usize, events: &mut Vec<Event>) {
+        let Some(gx) = self.nearest_gun_x() else {
+            return;
+        };
+        let Some(plane) = self.planes.get(index) else {
+            return;
+        };
+        let (cx, cy) = plane.body.center();
+        let gy = self.gun.as_ref().map(|g| g.body.center().1).unwrap_or(0.0);
+        let jitter = plane.aim_jitter;
+        let tx = gx + self.world_rng.next_bounded_centered(jitter) as f32;
+        let ty = gy + self.world_rng.next_bounded_centered(jitter) as f32;
+        let rocket = plane.kind == PlaneKind::RocketChopper;
+        self.spawn_enemy_bullet(
+            cx,
+            cy,
+            tx,
+            ty,
+            if rocket {
+                ProjectileKind::ChopperRocket
+            } else {
+                ProjectileKind::ChopperBullet
+            },
+            Some(index),
+        );
+        events.push(Event::ChopperFired {
+            x: cx,
+            y: cy,
+            rocket,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_enemy_bullet(
+        &mut self,
+        x: f32,
+        y: f32,
+        tx: f32,
+        ty: f32,
+        kind: ProjectileKind,
+        shooter: Option<usize>,
+    ) {
+        let size = match kind {
+            ProjectileKind::ChopperRocket => sizes::ROCKET,
+            _ => sizes::FRAGMENT, // bullet.png is small; fragment size is close
+        };
+        let (w, h) = (
+            (size.0 as f32 * self.scale).round() as i32,
+            (size.1 as f32 * self.scale).round() as i32,
+        );
+        let dx = tx - x;
+        let dy = ty - y;
+        let len = (dx * dx + dy * dy).sqrt().max(0.001);
+        // `bwo`: per-frame displacement = dir · f5² · 10 · d(); f5 = e()·k.
+        let k = match kind {
+            ProjectileKind::ChopperRocket => 4.0,
+            ProjectileKind::ChopperBullet => 4.5,
+            _ => 3.5,
+        };
+        let f5 = self.difficulty.speed_ratio() * k;
+        let speed = f5 * f5 * 10.0 * self.scale;
+        let radius = match kind {
+            ProjectileKind::ChopperRocket => (combat::PLAYER_ROCKET_RADIUS * self.scale) as i32,
+            _ => (2.0 * self.scale) as i32,
+        };
+        self.projectiles.push(Projectile {
+            body: Body::new(x - w as f32 / 2.0, y - h as f32 / 2.0, w, h, Contour::Nose),
+            kind,
+            vx: dx / len * speed,
+            vy: dy / len * speed,
+            radius,
+            shooter,
+        });
+    }
+
+    fn update_crashing_plane(&mut self, index: usize, events: &mut Vec<Event>) {
+        // `bvk.g()`.
+        let drift;
+        let move_r;
+        let spin;
+        let vert_r;
+        let (px, py);
+        let width_half;
+        {
+            let plane = &mut self.planes[index];
+            let d = plane.crash_drift * (((plane.crash_grow - 1.0) / 10.0) + 1.0);
+            plane.crash_drift = d;
+            drift = d;
+            move_r = physics::move_horizontal(&self.terrain, &mut plane.body, drift);
+            plane.crash_spin = (plane.crash_spin * plane.crash_grow).min(1.5);
+            spin = plane.crash_spin;
+            vert_r = physics::move_vertical(&self.terrain, &mut plane.body, spin * self.scale);
+            let c = plane.body.center();
+            px = c.0;
+            py = c.1;
+            width_half = plane.body.w as f32 / 2.0;
+        }
+        if move_r == 0 || vert_r == 0 {
+            // Crashed: 1/3 fireball, else terrain wreck.
+            let fireball = combat::crash_ends_in_fireball(&mut self.world_rng);
+            if fireball {
+                events.push(Event::PlaneDestroyed {
+                    x: px,
+                    y: py,
+                    midair_fireball: true,
+                });
+            } else {
+                self.terrain.dig(
+                    px as i32,
+                    py as i32,
+                    (width_half / 2.0) as i32,
+                    DigOp::Carve,
+                    false,
+                );
+                events.push(Event::PlaneDestroyed {
+                    x: px,
+                    y: py,
+                    midair_fireball: false,
+                });
+            }
+            self.planes[index].crash_spin = f32::NEG_INFINITY; // removal marker
+            self.wave.planes_destroyed += 1;
+            return;
+        }
+        // Off-screen while crashing → silent removal.
+        if px > self.width as f32 + width_half
+            || px < -width_half
+            || py < 0.0
+            || py > self.height as f32
+        {
+            self.planes[index].crash_spin = f32::NEG_INFINITY;
+        }
+    }
+
+    /// `bvk.c_()` — mid-air fireball destruction (bullets, EMP).
+    fn destroy_plane_fireball(&mut self, index: usize, events: &mut Vec<Event>) {
+        let (px, py, radius) = {
+            let Some(plane) = self.planes.get(index) else {
+                return;
+            };
+            let c = plane.body.center();
+            (c.0, c.1, plane.body.w as f32 / 2.0)
+        };
+        events.push(Event::Explosion {
+            x: px,
+            y: py,
+            radius,
+            kind: ExplosionKind::Rocket,
+        });
+        events.push(Event::PlaneDestroyed {
+            x: px,
+            y: py,
+            midair_fireball: true,
+        });
+        self.planes[index].crash_spin = f32::NEG_INFINITY;
+        self.wave.planes_destroyed += 1;
+    }
+
+    /// `bvk.c()` — catch fire and start crashing (bullet roll hit).
+    fn start_plane_crash(&mut self, index: usize, events: &mut Vec<Event>) {
+        let on_fire;
+        let eject_at;
+        {
+            let Some(plane) = self.planes.get_mut(index) else {
+                return;
+            };
+            let (px, py) = plane.body.center();
+            plane.crashing = true;
+            plane.body.no_terrain = false;
+            plane.body.facing = plane.dir < 0.0;
+            let (drift, grow) = combat::roll_crash_params(&mut self.world_rng);
+            plane.crash_drift = drift;
+            plane.crash_grow = grow;
+            plane.crash_spin = combat::CRASH_SPIN;
+            plane.hovering = false;
+            on_fire = plane.on_fire;
+            eject_at = Some((px, py));
+            events.push(Event::PlaneCrashStarted { x: px, y: py });
+        }
+        if combat::pilot_ejects(&mut self.world_rng, on_fire) {
+            let (px, py) = eject_at.unwrap();
+            self.spawn_parachute_unit(UnitKind::Pilot, px, py, events);
+        }
+    }
+
+    /// `Game.g()` — EMP: every on-screen aircraft catches fire and crashes.
+    fn emp_explode_all_planes(&mut self, events: &mut Vec<Event>) {
+        let targets: Vec<usize> = (0..self.planes.len())
+            .filter(|&i| {
+                let plane = &self.planes[i];
+                let left = plane.body.x;
+                let right = left + plane.body.w as f32;
+                right >= -10.0 && left <= self.width as f32 + 10.0
+            })
+            .collect();
+        for i in targets {
+            self.start_plane_crash(i, events);
+            // EMP fires the plane: no pilot eject.
+            if let Some(p) = self.planes.get_mut(i) {
+                p.on_fire = true;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Bullets hitting planes (`bvk.a(bwq)`)
+
+    fn bullet_hits_plane(&mut self, plane_index: usize, events: &mut Vec<Event>) {
+        let (crashing, flak, cooldown_left, px, py) = {
+            let Some(plane) = self.planes.get(plane_index) else {
+                return;
+            };
+            let c = plane.body.center();
+            (
+                plane.crashing,
+                plane.stars.flak,
+                plane.flak_cooldown,
+                c.0,
+                c.1,
+            )
+        };
+        if crashing {
+            self.destroy_plane_fireball(plane_index, events);
+            return;
+        }
+        if flak != 0 && cooldown_left == 0 {
+            self.planes[plane_index].flak_cooldown = crate::waves::flak_cooldown_frames(flak);
+            events.push(Event::FlakDeflect { x: px, y: py });
+            events.push(Event::Explosion {
+                x: px,
+                y: py,
+                radius: 10.0 * self.scale,
+                kind: ExplosionKind::Rocket,
+            });
+            return;
+        }
+        if self.world_rng.next_int_bounded(8) == 0 {
+            self.start_plane_crash(plane_index, events);
+        } else {
+            self.destroy_plane_fireball(plane_index, events);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Bombs
+
+    fn update_bombs(&mut self, events: &mut Vec<Event>) {
+        let count = self.bombs.len();
+        for i in 0..count {
+            if self.bombs[i].disarmed && self.bombs[i].dud {
+                self.update_disarmed_nuke(i, events);
+                continue;
+            }
+            if self.bombs[i].dud {
+                self.update_dud_bomb(i, events);
+                continue;
+            }
+            // Spin + fall (`bvm.d()`).
+            self.bombs[i].spin += 0.1;
+            self.bombs[i].body.rotation = self.bombs[i].spin;
+            let fall = self.bombs[i].speed * self.scale;
+            let r = physics::move_vertical_aggressive(
+                &self.terrain,
+                &mut self.bombs[i].body,
+                fall,
+                true,
+            );
+            match r {
+                0 => {
+                    self.explode_bomb(i, true, events);
+                    continue;
+                }
+                1 => {
+                    if self.bombs[i].body.y > 0.0 {
+                        self.bombs[i].disarmed = true; // removal marker (dud flag reuse)
+                        self.bombs[i].dud = true;
+                        self.bombs[i].fuse_ticks = -1;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            // Touching a ground unit mid-air kills it and explodes.
+            if let Some(unit_index) = self.bomb_touches_unit(i) {
+                self.kill_unit(unit_index, events);
+                self.explode_bomb(i, false, events);
+            }
+        }
+        // Remove bombs marked via fuse_ticks == -1.
+        self.bombs.retain(|b| b.fuse_ticks != -1);
+    }
+
+    fn bomb_touches_unit(&self, bomb_index: usize) -> Option<usize> {
+        let bomb = &self.bombs[bomb_index];
+        for (i, unit) in self.units.iter().enumerate() {
+            if !unit.dying && !unit.drowning && bomb.body.intersects(&unit.body) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn update_dud_bomb(&mut self, index: usize, events: &mut Vec<Event>) {
+        let mut explode = false;
+        let mut removed = false;
+        {
+            let bomb = &mut self.bombs[index];
+            bomb.spin += 0.1;
+            bomb.body.rotation = bomb.spin;
+            if !bomb.fuse_started {
+                // Gun touch starts the 2 s fuse (`bvm.g()`).
+                let touching = self
+                    .gun
+                    .as_ref()
+                    .filter(|g| !g.dying && !g.drowning)
+                    .map(|g| bomb.body.intersects(&g.body))
+                    .unwrap_or(false);
+                if touching {
+                    bomb.fuse_started = true;
+                    bomb.fuse_ticks = combat::DUD_FUSE_TICKS;
+                }
+            } else {
+                bomb.fuse_ticks -= 1;
+                if bomb.fuse_ticks % 25 == 0 && bomb.fuse_ticks > 0 {
+                    let (bx, by) = bomb.body.center();
+                    events.push(Event::DudBombTick {
+                        x: bx,
+                        y: by,
+                        seconds_left: (bomb.fuse_ticks + 24) / 25,
+                    });
+                }
+                if bomb.fuse_ticks <= 0 {
+                    explode = true;
+                }
+            }
+            if !explode {
+                let fall = bomb.speed * self.scale;
+                match physics::move_vertical_aggressive(&self.terrain, &mut bomb.body, fall, true) {
+                    0 => {}
+                    1 if bomb.body.y > 0.0 => {
+                        removed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if removed {
+            self.bombs[index].fuse_ticks = -1; // removal marker
+        }
+        if explode {
+            self.explode_bomb(index, false, events);
+        }
+    }
+
+    fn update_disarmed_nuke(&mut self, index: usize, events: &mut Vec<Event>) {
+        // `bwf.d()` — a disarmed nuke waiting to be touched spawns a crate.
+        let touch = self
+            .gun
+            .as_ref()
+            .filter(|g| !g.dying && !g.drowning)
+            .map(|g| g.body.intersects(&self.bombs[index].body))
+            .unwrap_or(false);
+        if touch {
+            let (nx, ny) = self.bombs[index].body.center();
+            events.push(Event::NukeWarheadTraded { x: nx, y: ny });
+            self.show_text(TXT_WARHEAD_TRADED, nx, ny, 12, events);
+            self.spawn_crate(nx, ny - 250.0 * self.scale, events);
+            self.bombs[index].fuse_ticks = -1; // removal marker
+            return;
+        }
+        // Disarmed nukes keep ticking down visually then vanish quietly.
+        self.bombs[index].fuse_ticks -= 1;
+        if self.bombs[index].fuse_ticks <= -100 {
+            self.bombs[index].fuse_ticks = -1;
+        }
+    }
+
+    /// `bvm.a(boolean)` + subclass overrides.
+    /// Detonate a bomb (test hook; runs inside `tick`).
+    pub fn explode_bomb(&mut self, index: usize, _with_crater: bool, events: &mut Vec<Event>) {
+        let (kind, cx, cy) = {
+            let bomb = &self.bombs[index];
+            let c = bomb.body.center();
+            (bomb.kind, c.0, c.1)
+        };
+        let radius = combat::BOMB_RADIUS * self.scale;
+        match kind {
+            BombKind::Napalm => {
+                // 4 fire fragments at the bomb (`bwd.a(boolean)`).
+                for _ in 0..4 {
+                    let (w, h) = (
+                        (combat::FIRE_PATCH_SIZE * self.scale) as i32,
+                        (combat::FIRE_PATCH_SIZE * self.scale) as i32,
+                    );
+                    self.effects.push(Effect::FirePatch {
+                        body: Body::new(
+                            cx - w as f32 / 2.0,
+                            cy - h as f32,
+                            w,
+                            h,
+                            Contour::BottomEdge,
+                        ),
+                        pursuit: 20,
+                        fire_timer: 0,
+                    });
+                }
+                events.push(Event::Explosion {
+                    x: cx,
+                    y: cy,
+                    radius,
+                    kind: ExplosionKind::Napalm,
+                });
+            }
+            BombKind::Cluster => {
+                for _ in 0..3 {
+                    let angle = self.world_rng.next_float() * std::f32::consts::TAU;
+                    let magnitude = (self.world_rng.next_float() * 1.5 + 3.0) * 0.7;
+                    let (w, h) = (
+                        (sizes::FRAGMENT.0 as f32 * self.scale * 0.7).round() as i32,
+                        (sizes::FRAGMENT.1 as f32 * self.scale * 0.7).round() as i32,
+                    );
+                    self.effects.push(Effect::Fragment {
+                        body: Body::new(cx, cy, w, h, Contour::BottomEdge),
+                        vx: angle.cos() * magnitude,
+                        vy: angle.sin() * magnitude,
+                        bounces: 0,
+                        restitution: 1.5,
+                        first_contact: true,
+                    });
+                }
+                events.push(Event::Explosion {
+                    x: cx,
+                    y: cy,
+                    radius,
+                    kind: ExplosionKind::Cluster,
+                });
+            }
+            BombKind::Gas => {
+                for _ in 0..6 {
+                    let (w, h) = (
+                        (combat::GAS_CLOUD_SIZE.0 * self.scale) as i32,
+                        (combat::GAS_CLOUD_SIZE.1 * self.scale) as i32,
+                    );
+                    let lifetime = self.world_rng.next_int_bounded(250) + 650;
+                    self.effects.push(Effect::GasCloud {
+                        body: Body::new(
+                            cx - w as f32 / 2.0,
+                            cy - h as f32 + 1.0,
+                            w,
+                            h,
+                            Contour::BottomEdge,
+                        ),
+                        lifetime,
+                        pursuit: 20,
+                        gas_timer: 0,
+                    });
+                }
+                events.push(Event::Explosion {
+                    x: cx,
+                    y: cy,
+                    radius,
+                    kind: ExplosionKind::Gas,
+                });
+            }
+            BombKind::Nuke => {
+                // Ground hit → uranium detonation (`bwf` → `bwg`).
+                events.push(Event::Explosion {
+                    x: cx,
+                    y: cy,
+                    radius,
+                    kind: ExplosionKind::NukeAir,
+                });
+                self.fallout.push(crate::entities::Fallout {
+                    x: cx as i32,
+                    y: cy as i32,
+                    frame: 0,
+                    kill_radius: (combat::NUKE_RADIUS * self.scale) as i32,
+                    crater_radius: (combat::NUKE_RADIUS * self.scale) as i32,
+                    rising: false,
+                    rise_y: cy,
+                });
+            }
+            BombKind::Regular => {
+                events.push(Event::Explosion {
+                    x: cx,
+                    y: cy,
+                    radius,
+                    kind: ExplosionKind::Bomb,
+                });
+            }
+        }
+        // Crater + kill radius (`bvm.a(boolean)` tail): plain, napalm and
+        // cluster bombs dig and kill; gas bursts and nukes spawn their effects
+        // instead (handled above).
+        if matches!(
+            kind,
+            BombKind::Regular | BombKind::Napalm | BombKind::Cluster
+        ) {
+            self.terrain
+                .dig(cx as i32, cy as i32, radius as i32, DigOp::Carve, false);
+            self.radius_kill(cx, cy, radius, events);
+        }
+        self.bombs[index].fuse_ticks = -1; // removal marker
+    }
+
+    /// Center-distance radius kill (test/app hook; `Game.a(x, y, radius)`).
+    pub fn radius_kill(&mut self, cx: f32, cy: f32, radius: f32, events: &mut Vec<Event>) {
+        for i in 0..self.units.len() {
+            if self.units[i].dying {
+                continue;
+            }
+            let (ux, uy) = self.units[i].body.center();
+            if combat::within_radius(cx, cy, ux, uy, radius) {
+                self.kill_unit(i, events);
+            }
+        }
+        // The gun dies within the blast too (same center rule).
+        if let Some(_idx) = self.gun_index() {
+            let (gx, gy) = self.gun.as_ref().unwrap().body.center();
+            if combat::within_radius(cx, cy, gx, gy, radius) {
+                self.kill_gun(events);
+            }
+        }
+    }
+
+    fn gun_index(&self) -> Option<usize> {
+        self.gun.as_ref().map(|_| 0)
+    }
+
+    fn spawn_crate(&mut self, x: f32, y: f32, events: &mut Vec<Event>) {
+        let kind = combat::roll_crate_kind(&mut self.world_rng);
+        let (w, h) = (
+            (sizes::CRATE.0 as f32 * self.scale).round() as i32,
+            (sizes::CRATE.1 as f32 * self.scale).round() as i32,
+        );
+        self.crates.push(Crate {
+            body: Body::new(x, y, w, h, Contour::BottomLeft),
+            kind,
+            speed: self.difficulty.speed_ratio() * 25.0,
+        });
+        events.push(Event::CrateDropped { x, y });
+    }
+
+    // ------------------------------------------------------------------
+    // Effects: fire patches, gas clouds, fragments, grenades
+
+    fn update_effects(&mut self, events: &mut Vec<Event>) {
+        let count = self.effects.len();
+        // Cross-entity actions deferred to after each movement scope.
+        let mut dissipate: Option<(f32, f32)> = None;
+        let mut grenade_blast: Option<(f32, f32)> = None;
+        for i in 0..count {
+            let fall_speed = 2.0 * self.difficulty.speed_ratio() * 10.0 * self.scale;
+            // Pursuit target resolved before the mutable scope (`bvq.d()`).
+            let pursuit_target = match &self.effects[i] {
+                Effect::FirePatch { .. } => self.find_other_effect(i, true),
+                Effect::GasCloud { .. } => self.find_other_effect(i, false),
+                _ => None,
+            };
+            {
+                match &mut self.effects[i] {
+                    Effect::FirePatch {
+                        body,
+                        pursuit,
+                        fire_timer,
+                    } => {
+                        *fire_timer += 1;
+                        if *pursuit > 0 {
+                            *pursuit -= 1;
+                            // Cluster toward other fire patches (`bvq.d()`).
+                            if let Some(target) = pursuit_target {
+                                let (tx, ty) = target;
+                                let (ex, ey) = body.center();
+                                let dx = ex - tx;
+                                let dy = ey - ty;
+                                let len = (dx * dx + dy * dy).sqrt().max(0.001);
+                                let jitter = self.world_rng.next_float() - 0.5;
+                                let mx = dx / len * 2.0 + jitter;
+                                let my = dy / len * 2.0 - jitter;
+                                if physics::move_horizontal(&self.terrain, body, mx * self.scale)
+                                    == 0
+                                {
+                                    physics::move_vertical(&self.terrain, body, -self.scale);
+                                } else {
+                                    physics::move_vertical(&self.terrain, body, my * self.scale);
+                                }
+                            }
+                        } else {
+                            if physics::move_vertical(&self.terrain, body, fall_speed) == 1 {
+                                body.h = 0
+                            }
+                        }
+                        // Shrink (`bwc.a()`): 1/5 chance per frame.
+                        if self.world_rng.next_int_bounded(5) == 0 && body.h > 0 {
+                            body.h -= 1;
+                            physics::snap_up(&self.terrain, body);
+                            if body.h <= 3 {
+                                body.h = 0; // removal marker
+                            }
+                        }
+                        if body.h > 0 {
+                            let (ex, ey) = body.center();
+                            if ex <= 0.0 || ex >= self.width as f32 || ey > self.height as f32 {
+                                body.h = 0;
+                            }
+                        }
+                    }
+                    Effect::GasCloud {
+                        body,
+                        lifetime,
+                        pursuit,
+                        gas_timer,
+                    } => {
+                        *lifetime -= 1;
+                        *gas_timer += 1;
+                        if *lifetime <= 0 {
+                            body.h = 0; // removal marker
+                        } else {
+                            if *pursuit > 0 {
+                                *pursuit -= 1;
+                                if let Some(target) = pursuit_target {
+                                    let (tx, ty) = target;
+                                    let (ex, ey) = body.center();
+                                    let dx = ex - tx;
+                                    let dy = ey - ty;
+                                    let len = (dx * dx + dy * dy).sqrt().max(0.001);
+                                    let jitter = self.world_rng.next_float() - 0.5;
+                                    let mx = dx / len * 2.0 + jitter;
+                                    let my = dy / len * 2.0 - jitter;
+                                    if physics::move_horizontal(
+                                        &self.terrain,
+                                        body,
+                                        mx * self.scale,
+                                    ) == 0
+                                    {
+                                        physics::move_vertical(&self.terrain, body, -self.scale);
+                                    } else {
+                                        physics::move_vertical(
+                                            &self.terrain,
+                                            body,
+                                            my * self.scale,
+                                        );
+                                    }
+                                }
+                            } else {
+                                if physics::move_vertical(&self.terrain, body, fall_speed) == 1 {
+                                    body.h = 0
+                                }
+                            }
+                            if body.h > 0 {
+                                let (ex, ey) = body.center();
+                                if ex <= 0.0 || ex >= self.width as f32 || ey > self.height as f32 {
+                                    body.h = 0;
+                                }
+                            }
+                        }
+                    }
+                    Effect::Fragment {
+                        body,
+                        vx,
+                        vy,
+                        bounces,
+                        restitution,
+                        first_contact,
+                    } => {
+                        *vy += 0.15;
+                        if vx.abs() < 0.15 {
+                            *vx = 0.0;
+                        }
+                        let mut done = false;
+                        match physics::move_vertical(&self.terrain, body, *vy * self.scale) {
+                            0 => {
+                                if *first_contact && self.world_rng.next_int_bounded(2) == 0 {
+                                    let c = body.center();
+                                    dissipate = Some(c);
+                                    done = true;
+                                } else {
+                                    if vy.abs() > 0.15 && vx.abs() > 0.15 {
+                                        *vy = -*vy / *restitution;
+                                    }
+                                    *bounces += 1;
+                                }
+                            }
+                            1 => {
+                                body.h = 0; // off-screen
+                                done = true;
+                            }
+                            _ => {}
+                        }
+                        if !done {
+                            match physics::move_horizontal(&self.terrain, body, *vx * self.scale) {
+                                0 => {
+                                    if *first_contact && self.world_rng.next_int_bounded(2) == 0 {
+                                        let c = body.center();
+                                        dissipate = Some(c);
+                                    } else {
+                                        *vx = -*vx / *restitution;
+                                        *bounces += 1;
+                                    }
+                                }
+                                1 => body.h = 0,
+                                _ => {}
+                            }
+                        }
+                        if body.h > 0 && vx.abs() > 0.15 && vy.abs() > 0.15 {
+                            body.rotation += 0.2;
+                        }
+                    }
+                    Effect::Grenade {
+                        body,
+                        vx,
+                        vy,
+                        fuse,
+                        restitution,
+                    } => {
+                        *vy += 0.15;
+                        let mut done = false;
+                        match physics::move_vertical(&self.terrain, body, *vy * self.scale) {
+                            0 => {
+                                if vy.abs() > 0.15 && vx.abs() > 0.15 {
+                                    *vy = -*vy / *restitution;
+                                }
+                            }
+                            1 => {
+                                body.h = 0;
+                                done = true;
+                            }
+                            _ => {}
+                        }
+                        if !done {
+                            match physics::move_horizontal(&self.terrain, body, *vx * self.scale) {
+                                0 => {
+                                    *vx = -*vx / *restitution;
+                                }
+                                1 => body.h = 0,
+                                _ => {}
+                            }
+                        }
+                        if body.h > 0 {
+                            *fuse -= 1;
+                            if *fuse <= 0 {
+                                grenade_blast = Some(body.center());
+                                body.h = 0;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(at) = dissipate.take() {
+                self.dissipate_fragment(at, events);
+                self.effects[i].set_removed();
+            }
+            if let Some(at) = grenade_blast.take() {
+                let radius = combat::GRENADE_RADIUS * self.scale;
+                events.push(Event::Explosion {
+                    x: at.0,
+                    y: at.1,
+                    radius,
+                    kind: ExplosionKind::Grenade,
+                });
+                self.radius_kill(at.0, at.1, radius, events);
+            }
+            // Touch effects for the still-live effect.
+            let body_copy = self.effects[i].touch_body();
+            if let Some(body) = body_copy {
+                let kills = !matches!(self.effects[i], Effect::GasCloud { .. });
+                self.effect_body_touch(&body, kills, events);
+            }
+        }
+        self.effects.retain(|e| !e.is_removed());
+    }
+
+    fn find_other_effect(&self, index: usize, fire: bool) -> Option<(f32, f32)> {
+        for (i, e) in self.effects.iter().enumerate() {
+            if i == index {
+                continue;
+            }
+            let same_kind = matches!(e, Effect::FirePatch { .. }) == fire;
+            if !same_kind {
+                continue;
+            }
+            let (other_x, other_y) = match e {
+                Effect::FirePatch { body, .. } | Effect::GasCloud { body, .. } => body.center(),
+                _ => continue,
+            };
+            let (my_x, my_y) = match &self.effects[index] {
+                Effect::FirePatch { body, .. } | Effect::GasCloud { body, .. } => body.center(),
+                _ => continue,
+            };
+            let dx = my_x - other_x;
+            let dy = my_y - other_y;
+            if dx * dx + dy * dy < (50.0 * self.scale).powi(2) {
+                return Some((other_x, other_y));
+            }
+        }
+        None
+    }
+
+    /// Touch resolution for fire patches / fragments (kill) and gas clouds
+    /// (poison) — `bwc/bvv.a(bwt)` and `bvx.a(bwt)` → `bwt.g()`/`bwt.N()`.
+    fn effect_body_touch(&mut self, body: &Body, kills: bool, events: &mut Vec<Event>) {
+        for i in 0..self.units.len() {
+            if !self.units[i].dying && body.intersects(&self.units[i].body) {
+                if kills {
+                    self.kill_unit(i, events);
+                } else {
+                    self.units[i].poisoned = true;
+                }
+            }
+        }
+        let touches_gun = self
+            .gun
+            .as_ref()
+            .filter(|g| !g.dying && !g.drowning)
+            .map(|g| body.intersects(&g.body))
+            .unwrap_or(false);
+        if touches_gun {
+            if kills {
+                self.kill_gun(events);
+            } else {
+                self.poison_gun(events);
+            }
+        }
+    }
+    fn dissipate_fragment(&mut self, at: (f32, f32), events: &mut Vec<Event>) {
+        let radius = (combat::FRAGMENT_RADIUS * self.scale) as i32;
+        self.terrain
+            .dig(at.0 as i32, at.1 as i32, radius / 2, DigOp::Carve, false);
+        self.radius_kill(at.0, at.1, radius as f32, events);
+        events.push(Event::Explosion {
+            x: at.0,
+            y: at.1,
+            radius: radius as f32,
+            kind: ExplosionKind::Fragment,
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Projectiles
+
+    fn update_projectiles(&mut self, events: &mut Vec<Event>) {
+        let count = self.projectiles.len();
+        for i in 0..count {
+            // Movement (vertical then horizontal, like `bwo.d()`).
+            let mut impact = false;
+            let mut gone = false;
+            {
+                let Some(p) = self.projectiles.get_mut(i) else {
+                    continue;
+                };
+                if p.body.h == 0 {
+                    continue; // removal marker
+                }
+                let rv = physics::move_vertical(&self.terrain, &mut p.body, p.vy);
+                let rh = if rv == 0 {
+                    impact = true;
+                    2
+                } else if rv == 1 {
+                    let (px, py) = p.body.center();
+                    let far_out = px < -50.0
+                        || px > self.width as f32 + 50.0
+                        || p.body.y > self.height as f32
+                        || py < 0.0 && !matches!(p.kind, ProjectileKind::PlayerRocket { .. });
+                    if !matches!(p.kind, ProjectileKind::PlayerRocket { .. }) || far_out {
+                        gone = true;
+                    }
+                    2
+                } else {
+                    let rh = physics::move_horizontal(&self.terrain, &mut p.body, p.vx);
+                    if rh == 0 {
+                        impact = true;
+                    } else if rh == 1 {
+                        let (px, _) = p.body.center();
+                        let far_out = px < -50.0 || px > self.width as f32 + 50.0;
+                        if !matches!(p.kind, ProjectileKind::PlayerRocket { .. }) || far_out {
+                            gone = true;
+                        }
+                    }
+                    2
+                };
+                let _ = rh;
+            }
+            if gone {
+                self.projectiles[i].body.h = 0;
+                continue;
+            }
+            if impact {
+                self.explode_projectile(i, events);
+                continue;
+            }
+            // Collision checks (no mutable borrow held).
+            let (
+                kind,
+                _piercing,
+                intersects_plane,
+                plane_index,
+                hit_unit,
+                unit_index,
+                hit_bomb,
+                bomb_index,
+            ) = {
+                let p = &self.projectiles[i];
+                let mut ints_plane = false;
+                let mut pi_hit = usize::MAX;
+                let mut ints_unit = false;
+                let mut ui_hit = usize::MAX;
+                let mut ints_bomb = false;
+                let mut bi_hit = usize::MAX;
+                match p.kind {
+                    ProjectileKind::PlayerRocket { piercing } => {
+                        for pi in 0..self.planes.len() {
+                            if self.planes[pi].crash_spin == f32::NEG_INFINITY {
+                                continue;
+                            }
+                            if p.body.intersects(&self.planes[pi].body) {
+                                ints_plane = true;
+                                pi_hit = pi;
+                                break;
+                            }
+                        }
+                        if !ints_plane {
+                            for ui in 0..self.units.len() {
+                                if !self.units[ui].dying && p.body.intersects(&self.units[ui].body)
+                                {
+                                    ints_unit = true;
+                                    ui_hit = ui;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ints_plane && !ints_unit {
+                            for bi in 0..self.bombs.len() {
+                                if self.bombs[bi].fuse_ticks == -1 {
+                                    continue;
+                                }
+                                if p.body.intersects(&self.bombs[bi].body) {
+                                    ints_bomb = true;
+                                    bi_hit = bi;
+                                    break;
+                                }
+                            }
+                        }
+                        (
+                            p.kind, piercing, ints_plane, pi_hit, ints_unit, ui_hit, ints_bomb,
+                            bi_hit,
+                        )
+                    }
+                    ProjectileKind::ChopperRocket | ProjectileKind::ChopperBullet => {
+                        for ui in 0..self.units.len() {
+                            if !self.units[ui].dying && p.body.intersects(&self.units[ui].body) {
+                                ints_unit = true;
+                                ui_hit = ui;
+                                break;
+                            }
+                        }
+                        (
+                            p.kind, false, ints_plane, pi_hit, ints_unit, ui_hit, ints_bomb, bi_hit,
+                        )
+                    }
+                }
+            };
+            match kind {
+                ProjectileKind::PlayerRocket { piercing } => {
+                    if intersects_plane {
+                        self.bullet_hits_plane(plane_index, events);
+                        if !piercing {
+                            self.projectiles[i].body.h = 0;
+                            continue;
+                        }
+                    }
+                    if hit_unit {
+                        self.kill_unit(unit_index, events);
+                        if !piercing {
+                            self.projectiles[i].body.h = 0;
+                            continue;
+                        }
+                    }
+                    if hit_bomb {
+                        if self.bombs[bomb_index].dud {
+                            self.explode_bomb(bomb_index, false, events);
+                        } else if matches!(self.bombs[bomb_index].kind, BombKind::Gas) {
+                            // Gas bombs dissipate (`bvw.a()`).
+                            let (gx, gy) = self.bombs[bomb_index].body.center();
+                            events.push(Event::Explosion {
+                                x: gx,
+                                y: gy,
+                                radius: 20.0 * self.scale,
+                                kind: ExplosionKind::Gas,
+                            });
+                            self.bombs[bomb_index].fuse_ticks = -1;
+                        } else if matches!(self.bombs[bomb_index].kind, BombKind::Nuke) {
+                            // Air burst → disarm (`bwf.a()`), always.
+                            let (nx, ny) = self.bombs[bomb_index].body.center();
+                            self.bombs[bomb_index].disarmed = true;
+                            self.bombs[bomb_index].dud = true;
+                            events.push(Event::NukeDisarmed { x: nx, y: ny });
+                            self.one_time_text(TXT_DISARMED, nx, ny, 12, events);
+                        } else {
+                            // Live bombs silently vanish (`bwp/bwd/bvr.a()`).
+                            self.bombs[bomb_index].fuse_ticks = -1;
+                        }
+                        if !piercing {
+                            self.projectiles[i].body.h = 0;
+                            continue;
+                        }
+                    }
+                }
+                ProjectileKind::ChopperRocket | ProjectileKind::ChopperBullet => {
+                    if hit_unit {
+                        self.kill_unit(unit_index, events);
+                        self.projectiles[i].body.h = 0;
+                        continue;
+                    }
+                    let touches_gun = self
+                        .gun
+                        .as_ref()
+                        .filter(|g| !g.dying && !g.drowning)
+                        .map(|g| self.projectiles[i].body.intersects(&g.body))
+                        .unwrap_or(false);
+                    if touches_gun {
+                        self.kill_gun(events);
+                        self.projectiles[i].body.h = 0;
+                    }
+                }
+            }
+        }
+        self.projectiles.retain(|p| p.body.h != 0);
+    }
+
+    /// `bwo.a()` — projectile explosion on terrain.
+    fn explode_projectile(&mut self, index: usize, events: &mut Vec<Event>) {
+        let (kind, ix, iy, radius) = {
+            let p = &self.projectiles[index];
+            let pts = p.body.contour_points();
+            (p.kind, pts[0].0, pts[0].1, p.radius as f32)
+        };
+        match kind {
+            ProjectileKind::PlayerRocket { .. } => {
+                // Chain-detonate one dud bomb within radius (`bwq.a()`).
+                if let Some(bi) = self.bomb_within(ix, iy, radius) {
+                    if self.bombs[bi].dud {
+                        self.explode_bomb(bi, false, events);
+                    }
+                }
+                self.terrain
+                    .dig(ix as i32, iy as i32, radius as i32, DigOp::Carve, false);
+                events.push(Event::Explosion {
+                    x: ix,
+                    y: iy,
+                    radius,
+                    kind: ExplosionKind::Rocket,
+                });
+                // Rocket returns to ammo (`bwq.b(boolean)` → `launcher.h()`).
+                if let Some(gun) = self.gun.as_mut() {
+                    gun.rockets_in_air = (gun.rockets_in_air - 1).max(0);
+                }
+            }
+            ProjectileKind::ChopperRocket => {
+                self.terrain
+                    .dig(ix as i32, iy as i32, radius as i32, DigOp::Carve, false);
+                events.push(Event::Explosion {
+                    x: ix,
+                    y: iy,
+                    radius,
+                    kind: ExplosionKind::BulletGround,
+                });
+            }
+            ProjectileKind::ChopperBullet => {
+                events.push(Event::Explosion {
+                    x: ix,
+                    y: iy,
+                    radius,
+                    kind: ExplosionKind::BulletGround,
+                });
+            }
+        }
+        self.projectiles[index].body.h = 0;
+    }
+
+    fn bomb_within(&self, x: f32, y: f32, radius: f32) -> Option<usize> {
+        for (i, b) in self.bombs.iter().enumerate() {
+            if b.fuse_ticks == -1 {
+                continue;
+            }
+            let (bx, by) = b.body.center();
+            if combat::within_radius(x, y, bx, by, radius) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    // ------------------------------------------------------------------
+    // Crates
+
+    fn update_crates(&mut self, events: &mut Vec<Event>) {
+        for i in 0..self.crates.len() {
+            {
+                let speed = self.crates[i].speed * self.scale;
+                let r = physics::move_vertical(&self.terrain, &mut self.crates[i].body, speed);
+                if r == 1 && self.crates[i].body.y >= self.terrain.height as f32 {
+                    self.crates[i].body.h = 0;
+                    continue;
+                }
+            }
+            // Crates rest on the ground and wait for a consumable gun.
+            let pickup = self
+                .gun
+                .as_ref()
+                .filter(|g| !g.dying && !g.drowning)
+                .map(|g| g.body.intersects(&self.crates[i].body))
+                .unwrap_or(false);
+            if !pickup {
+                continue;
+            }
+            let kind = self.crates[i].kind;
+            let (cx, cy) = self.crates[i].body.center();
+            let consumed = self.apply_crate(kind, events);
+            if consumed {
+                events.push(Event::CratePickup { x: cx, y: cy, kind });
+                self.crates[i].body.h = 0;
+            } else {
+                events.push(Event::CrateRejected { x: cx, y: cy, kind });
+            }
+        }
+        self.crates.retain(|c| c.body.h != 0);
+    }
+
+    /// `bwv/bww/bwx/bwy` — returns true when the crate is consumed.
+    /// Apply a crate to the gun (test hook; runs inside `tick`).
+    pub fn apply_crate(&mut self, kind: CrateKind, events: &mut Vec<Event>) -> bool {
+        let Some(gun) = self.gun.as_mut() else {
+            return false;
+        };
+        match kind {
+            CrateKind::Emp => {
+                let mut evs = Vec::new();
+                self.emp_explode_all_planes(&mut evs);
+                events.extend(evs);
+                true
+            }
+            CrateKind::ExtraRocket => {
+                if !gun.can_take_rocket() {
+                    return false;
+                }
+                gun.ammo += 1;
+                true
+            }
+            CrateKind::ArmorPiercing => {
+                if gun.piercing {
+                    return false;
+                }
+                gun.piercing = true;
+                if gun.ammo > 2 {
+                    // DOWNGRADED_ROCKETS: cap at 2, label swaps, stays.
+                    gun.ammo = 2;
+                    return false;
+                }
+                true
+            }
+            CrateKind::MultiJumpBoots => {
+                if !gun.has_unlimited_jumps() {
+                    gun.max_jumps = i32::MAX;
+                    gun.jumps_left = i32::MAX;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Fallout (`bwg`)
+
+    /// Advance the fallout timeline (test hook; runs inside `tick`).
+    pub fn update_fallout(&mut self, events: &mut Vec<Event>) {
+        let count = self.fallout.len();
+        for i in 0..count {
+            let (mut phase1, mut phase2, mut phase3, mut phase4, mut done, mut kill_at) =
+                (false, false, false, false, false, None);
+            {
+                let f = &mut self.fallout[i];
+                f.frame += 1;
+                if f.frame == 1 {
+                    phase1 = true;
+                }
+                if f.frame == 50 {
+                    phase2 = true;
+                }
+                if f.frame == 60 {
+                    phase3 = true;
+                }
+                if f.frame == 70 {
+                    phase4 = true;
+                }
+                if f.frame == 180 {
+                    f.kill_radius = -1; // removal marker
+                    done = true;
+                }
+                if f.rising {
+                    f.rise_y -= 1.2 * self.scale;
+                }
+                if !done && f.kill_radius > 0 {
+                    kill_at = Some((f.x as f32, f.y as f32, f.kill_radius as f32));
+                }
+            }
+            let (fx, fy, crater_radius) = (
+                self.fallout[i].x,
+                self.fallout[i].y,
+                self.fallout[i].crater_radius,
+            );
+            if phase1 {
+                self.terrain.dig(fx, fy, crater_radius, DigOp::Carve, false);
+                events.push(Event::FalloutPhase1 { x: fx, y: fy });
+            }
+            if phase2 {
+                // 4 fire fragments + scorch 1.8·r (`bwg.c()`).
+                let (w, h) = (
+                    (combat::FIRE_PATCH_SIZE * self.scale) as i32,
+                    (combat::FIRE_PATCH_SIZE * self.scale) as i32,
+                );
+                for _ in 0..4 {
+                    self.effects.push(Effect::FirePatch {
+                        body: Body::new(
+                            fx as f32 - w as f32 / 2.0,
+                            (fy + crater_radius) as f32 - h as f32,
+                            w,
+                            h,
+                            Contour::BottomEdge,
+                        ),
+                        pursuit: 20,
+                        fire_timer: 0,
+                    });
+                }
+                let p = (crater_radius as f32 * 1.8) as i32;
+                self.terrain.dig(fx, fy, p, DigOp::Scorch, false);
+                self.fallout[i].kill_radius = p;
+                self.fallout[i].rising = true;
+                events.push(Event::FalloutPhase2 { x: fx, y: fy });
+                self.one_time_text(TXT_URANIUM, fx as f32, fy as f32, 12, events);
+            }
+            if phase3 {
+                let m = (crater_radius as f32 * 1.9) as i32;
+                self.terrain.dig(fx, fy, m, DigOp::Scorch, false);
+                self.fallout[i].kill_radius = m;
+            }
+            if phase4 {
+                let n = crater_radius * 2;
+                self.terrain.dig(fx, fy, n, DigOp::Scorch, false);
+                self.fallout[i].kill_radius = n;
+            }
+            if done {
+                continue;
+            }
+            // Kills every ground unit inside the radius, every frame.
+            if let Some((kx, ky, kr)) = kill_at {
+                self.radius_kill(kx, ky, kr, events);
+            }
+        }
+        self.fallout.retain(|f| f.kill_radius != -1);
+    }
+
+    // ------------------------------------------------------------------
+    // Texts
+
+    fn update_texts(&mut self, events: &mut Vec<Event>) {
+        for t in &mut self.texts {
+            t.y -= 1.0 * self.difficulty.speed_ratio() * 10.0 * self.scale;
+            t.ticks -= 1;
+        }
+        let _ = events;
+        self.texts.retain(|t| t.ticks > 0);
+    }
+
+    // ------------------------------------------------------------------
+    // Death sweep
+
+    fn sweep_dead(&mut self) {
+        // Units: 30-frame death animation then removal; freefall deaths and
+        // off-screen removals are instant.
+        for unit in &mut self.units {
+            if unit.dying {
+                unit.anim_ticks += 1;
+                if unit.anim_ticks >= combat::DEATH_ANIM_FRAMES {
+                    unit.anim_ticks = combat::DEATH_ANIM_FRAMES + 1; // done
+                }
+            }
+        }
+        self.units
+            .retain(|u| !(u.dying && u.anim_ticks > combat::DEATH_ANIM_FRAMES));
+        self.planes.retain(|p| p.crash_spin != f32::NEG_INFINITY);
+    }
+}
+
+/// Mark a unit dead without emitting the event (borrow-free helper).
+fn kill_unit_mark(unit: &mut Unit) {
+    unit.dying = true;
+    unit.anim_ticks = 0;
+    unit.dead_anim = 100;
+    unit.parachute = None;
+}
+
+/// `bwm.h()` — respawn stats reset (upgrade losses applied by the caller).
+fn reset_gun(gun: &mut Gun, width: i32) {
+    gun.body.x = width as f32 / 2.0 - gun.body.w as f32 / 2.0;
+    gun.body.y = 0.0;
+    gun.body.rotation = 0.0;
+    gun.hp = combat::HP;
+    gun.blink = 100;
+    gun.jumps_left = gun.max_jumps.min(2);
+    gun.jump_vx = 0.0;
+    gun.jump_vy = 1.0;
+    gun.airborne = false;
+    gun.walk_vel = 0.0;
+    gun.dying = false;
+    gun.drowning = false;
+    gun.anim_ticks = 0;
+    gun.dig_cursor = None;
+    gun.rockets_in_air = 0;
+    gun.rocket_cooldown = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn small_state(seed: i64) -> GameState {
+        GameState::new(480, 320, Difficulty::Easy, seed)
+    }
+
+    #[test]
+    fn start_game_spawns_gun_and_wave() {
+        let mut st = small_state(1);
+        let mut events = Vec::new();
+        st.start_game(Difficulty::Easy, 1, &mut events);
+        assert!(st.gun.is_some());
+        assert_eq!(st.lives, combat::START_LIVES - 1);
+        assert_eq!(st.wave.wave, 1);
+        assert!(!st.planes.is_empty(), "wave 1 spawns planes");
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::WaveStart { wave: 1 })));
+    }
+
+    #[test]
+    fn tick_is_deterministic() {
+        let mut a = small_state(2);
+        let mut b = small_state(2);
+        let mut evs = Vec::new();
+        a.start_game(Difficulty::Hard, 2, &mut evs);
+        b.start_game(Difficulty::Hard, 2, &mut evs);
+        let mut ea = Vec::new();
+        let mut eb = Vec::new();
+        for _ in 0..200 {
+            a.tick(&[], &mut ea);
+            b.tick(&[], &mut eb);
+        }
+        assert_eq!(a.wave.wave, b.wave.wave);
+        assert_eq!(a.planes.len(), b.planes.len());
+        assert_eq!(ea.len(), eb.len());
+    }
+
+    #[test]
+    fn gun_dies_after_three_deaths_without_capture() {
+        let mut st = small_state(3);
+        let mut evs = Vec::new();
+        st.start_game(Difficulty::Easy, 3, &mut evs);
+        // Force three gun deaths via radius kill; 80 ticks per death cover the
+        // 30-frame death animation and the 40-frame game-over delay.
+        for _ in 0..3 {
+            if let Some(gun) = st.gun.as_ref() {
+                let (gx, gy) = gun.body.center();
+                st.radius_kill(gx, gy, 50.0, &mut evs);
+            }
+            for _ in 0..80 {
+                st.tick(&[], &mut evs);
+            }
+        }
+        assert!(st.gun.is_none(), "no lives left");
+        assert_eq!(st.state, State::GameOver);
+        assert_eq!(st.score(), 0);
+    }
+
+    #[test]
+    fn classic_difficulty_bottomless() {
+        let mut st = GameState::new(480, 320, Difficulty::Classic, 4);
+        assert!(!st.terrain.bottomless());
+        let mut evs = Vec::new();
+        st.start_game(Difficulty::Classic, 4, &mut evs);
+        assert!(st.terrain.bottomless());
+    }
+
+    #[test]
+    fn dig_carves_terrain() {
+        let mut st = small_state(5);
+        let mut evs = Vec::new();
+        st.start_game(Difficulty::Easy, 5, &mut evs);
+        // Let the gun fall onto the terrain before digging.
+        for _ in 0..60 {
+            st.tick(&[], &mut evs);
+        }
+        let (gx, gy) = st.gun.as_ref().unwrap().body.center();
+        let mut evs = Vec::new();
+        st.handle_input(&Input::DigStart { x: gx, y: gy + 8.0 }, &mut evs);
+        for i in 1..30 {
+            st.handle_input(
+                &Input::DigMove {
+                    x: gx + i as f32,
+                    y: gy + 8.0 + i as f32 * 0.5,
+                },
+                &mut evs,
+            );
+        }
+        st.handle_input(&Input::DigEnd, &mut evs);
+        assert!(evs.iter().any(|e| matches!(e, Event::DigSound)));
+        // Some terrain was carved near the dig path.
+        let carved = (0..30).any(|i| st.terrain.is_air(gx as i32 + i, gy as i32 + 8 + i / 2));
+        assert!(carved, "dig path carved into terrain");
+    }
+}
