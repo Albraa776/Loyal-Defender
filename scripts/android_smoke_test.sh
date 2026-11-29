@@ -132,7 +132,11 @@ tap_screen() {
     270) tx="$((LH - y))"; ty="$x" ;;
     *) tx="$x"; ty="$y" ;;
   esac
-  adb shell input swipe "$tx" "$ty" "$tx" "$ty" 160
+  case "${INPUT_MODE:-touchscreen-swipe}" in
+    mouse) adb shell input mouse tap "$tx" "$ty" ;;
+    tap) adb shell input tap "$tx" "$ty" ;;
+    *) adb shell input touchscreen swipe "$tx" "$ty" "$tx" "$ty" 160 ;;
+  esac
 }
 
 # Assert two frames differ by at least $2 AE pixels (fuzz $3%); "$1" names the
@@ -236,7 +240,8 @@ screencap test-results/f_welcome.png
 [ -s test-results/f_welcome.png ] || { emit_err "screencap produced no data"; exit 1; }
 
 TAP_ROTATION=0
-adb shell input swipe "$SETTINGS_X" "$SETTINGS_Y" "$SETTINGS_X" "$SETTINGS_Y" 800 &
+INPUT_MODE=touchscreen-swipe
+adb shell input touchscreen swipe "$SETTINGS_X" "$SETTINGS_Y" "$SETTINGS_X" "$SETTINGS_Y" 800 &
 FIRST_TAP_PID=$!
 sleep 0.2
 screencap test-results/f_touch_held.png
@@ -244,17 +249,23 @@ wait "$FIRST_TAP_PID" || true
 sleep 2
 screencap test-results/f_settings.png
 settings_ae="$($AE_COUNT -metric AE -fuzz 12 test-results/f_welcome.png test-results/f_settings.png null: 2>&1 | tail -n 1 | grep -Eo '[0-9]+' | head -n 1 || true)"
-if [ -z "$settings_ae" ] || [ "$settings_ae" -lt "$TRANSITION_MIN" ]; then
-  for rotation in 90 180 270; do
-    TAP_ROTATION="$rotation"
-    tap_screen "$SETTINGS_X" "$SETTINGS_Y" || true
-    sleep 2
-    screencap test-results/f_settings.png
-    settings_ae="$($AE_COUNT -metric AE -fuzz 12 test-results/f_welcome.png test-results/f_settings.png null: 2>&1 | tail -n 1 | grep -Eo '[0-9]+' | head -n 1 || true)"
-    if [ -n "$settings_ae" ] && [ "$settings_ae" -ge "$TRANSITION_MIN" ]; then
-      echo "Welcome->Settings succeeded with ${rotation}-degree input rotation (AE=$settings_ae)"
-      break
-    fi
+if [ -n "$settings_ae" ] && [ "$settings_ae" -ge "$TRANSITION_MIN" ]; then
+  echo "Welcome->Settings succeeded with touchscreen swipe (AE=$settings_ae)"
+else
+  settings_ae=""
+  for mode in touchscreen-swipe tap mouse; do
+    for rotation in 0 90 180 270; do
+      INPUT_MODE="$mode"
+      TAP_ROTATION="$rotation"
+      tap_screen "$SETTINGS_X" "$SETTINGS_Y" || true
+      sleep 1
+      screencap test-results/f_settings.png
+      settings_ae="$($AE_COUNT -metric AE -fuzz 12 test-results/f_welcome.png test-results/f_settings.png null: 2>&1 | tail -n 1 | grep -Eo '[0-9]+' | head -n 1 || true)"
+      if [ -n "$settings_ae" ] && [ "$settings_ae" -ge "$TRANSITION_MIN" ]; then
+        echo "Welcome->Settings succeeded with $mode and ${rotation}-degree input rotation (AE=$settings_ae)"
+        break 2
+      fi
+    done
   done
 fi
 if [ -z "$settings_ae" ] || [ "$settings_ae" -lt "$TRANSITION_MIN" ]; then
