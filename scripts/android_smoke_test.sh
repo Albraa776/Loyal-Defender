@@ -26,6 +26,14 @@ if [ ! -f "$APK" ]; then
   exit 1
 fi
 
+# Emulator images expose a portrait-native panel. Override the display before
+# launch so automated input uses an explicit landscape coordinate space.
+TEST_SCREEN_SIZE="${TEST_SCREEN_SIZE:-640x360}"
+TEST_SCREEN_DENSITY="${TEST_SCREEN_DENSITY:-160}"
+adb shell wm size "$TEST_SCREEN_SIZE" >/dev/null
+adb shell wm density "$TEST_SCREEN_DENSITY" >/dev/null
+sleep 2
+
 REL="$(adb shell getprop ro.build.version.release | tr -d '\r\n')"
 SDK="$(adb shell getprop ro.build.version.sdk | tr -d '\r\n')"
 echo "Installing $APK on Android $REL (API $SDK)"
@@ -141,7 +149,7 @@ check_fatal_logcat "launch"
 # Logical screen = physical/density; fractions are preserved so we compute in
 # logical pixels and multiply by density for `input tap`.
 # ---------------------------------------------------------------------------
-WH="$(adb shell wm size | awk '/Physical size:/{print $3}' | tr -d '\r')"
+WH="$(adb shell wm size | awk -F': ' '/Override size:/{override=$2} /Physical size:/{physical=$2} END{print override ? override : physical}' | tr -d '\r')"
 DPI_UNITS="$(adb shell wm density | awk -F': ' '/density/{d=$2} END{print d}' | tr -d '\r')"
 [ -n "$DPI_UNITS" ] || DPI_UNITS="$(adb shell getprop ro.sf.lcd_density | tr -d '\r')"
 read -r LW LH < <(python3 -c "a,b=map(int,'$WH'.split('x')); print(max(a,b), min(a,b))")

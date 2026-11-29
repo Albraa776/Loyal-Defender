@@ -49,21 +49,22 @@ a matching NDK/SDK.
    (reactivecircus/android-emulator-runner@v2, KVM udev rule for hardware
    acceleration, `fail-fast: false` so every leg always runs):
 
-   | API | Image                     | Purpose                                   |
-   | --- | ------------------------- | ----------------------------------------- |
-   | 21  | default, x86              | declared minSdk and legacy verifier      |
-   | 22  | default, x86              | previous low-API baseline                 |
-   | 28  | default, x86_64           | Android 9 compatibility                  |
-   | 30  | google_apis, x86_64       | Android 11 platform transition           |
-   | 34  | google_apis, x86_64       | Android 14 insets and gesture behavior   |
-   | 35  | google_apis_ps16k, x86_64 | Android 15 with 16 KB system pages       |
-   | 36  | google_apis_ps16k, x86_64 | Android 16 with 16 KB system pages       |
+   | API | Image                     | Display          | Purpose                                  |
+   | --- | ------------------------- | ---------------- | ---------------------------------------- |
+   | 21  | default, x86              | 640×360 @ 160 dpi | declared minSdk and legacy verifier     |
+   | 22  | default, x86              | 640×360 @ 160 dpi | previous low-API baseline                |
+   | 28  | default, x86_64           | 640×360 @ 160 dpi | Android 9 compatibility                  |
+   | 30  | google_apis, x86_64       | 640×360 @ 160 dpi | Android 11 platform transition           |
+   | 34  | google_apis, x86_64       | 1280×720 @ 320 dpi | Android 14 and high-density rendering    |
+   | 35  | google_apis_ps16k, x86_64 | 640×360 @ 160 dpi | Android 15 with 16 KB system pages      |
+   | 36  | google_apis_ps16k, x86_64 | 640×360 @ 160 dpi | Android 16 with 16 KB system pages      |
 
    `scripts/android_smoke_test.sh` drives the real UI on each leg: Welcome →
    SETTINGS → toggle PARTICLES → Back → PLAY → EASY → fire a rocket. After
    every scripted tap it screenshots the device and asserts the screen actually
    changed (ImageMagick `compare -metric AE` with a fuzz margin vs the previous
-   frame), re-derives tap coordinates from the app's own layout math, asserts
+   frame), configures explicit landscape emulated displays, re-derives tap
+   coordinates from the app's own layout math, asserts
    the persisted particle setting before and after a process restart via
    `adb root` (emulator images only — the release APK is not debuggable), then
    installs the latest published APK, creates real save data, updates it in

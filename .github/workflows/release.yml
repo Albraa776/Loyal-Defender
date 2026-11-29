@@ -5,7 +5,8 @@ name: Release (APK + source ZIP)
 # Verifies APK integrity (manifest, DEX 035 for API 21+, 16 KB ELF alignment,
 # matching native library names, audio/art assets) and boots it on an emulator
 # matrix — API 21/22 floor coverage, API 28/30 compatibility transitions, and
-# APIs 34/35/36 modern runtimes (including a 16 KB page-size system image) —
+# APIs 34/35/36 modern runtimes (including a 16 KB page-size system image),
+# with explicit low-resolution landscape and high-density display profiles —
 # driving the UI and checking settings persistence/process restart plus fatal
 # errors (scripts/android_smoke_test.sh).
 # Tag pushes additionally publish a GitHub Release with both files attached.
@@ -329,6 +330,7 @@ jobs:
   # 22 floor leg, Android 9, the API 30 storage transition, and Android 14–16.
   # API 21 uses the available x86 image; later API levels use x86_64. API 35
   # and 36 use Google's 16 KB page-size images to exercise modern loader paths.
+  # All legs force an explicit landscape resolution; API 34 also covers high DPI.
   # Release publication requires every leg to pass. CI artifacts uploaded by
   # the APK job remain unapproved build outputs until all required jobs pass.
   # ------------------------------------------------------------------
@@ -344,29 +346,43 @@ jobs:
           - api-level: 21
             arch: x86
             target: default
+            screen-size: 640x360
+            density: 160
           # Android 5.1 — retain the previously tested old-runtime leg.
           - api-level: 22
             arch: x86
             target: default
+            screen-size: 640x360
+            density: 160
           # Android 9 — the original smoke-test leg, kept.
           - api-level: 28
             arch: x86_64
             target: default
+            screen-size: 640x360
+            density: 160
           # Android 11 — scoped-storage and platform behavior transition.
           - api-level: 30
             arch: x86_64
             target: google_apis
+            screen-size: 640x360
+            density: 160
           # Android 14 — modern target SDK behavior (insets, back gesture).
           - api-level: 34
             arch: x86_64
             target: google_apis
+            screen-size: 1280x720
+            density: 320
           # Android 15/16 — 16 KB page-size emulator images.
           - api-level: 35
             arch: x86_64
             target: google_apis_ps16k
+            screen-size: 640x360
+            density: 160
           - api-level: 36
             arch: x86_64
             target: google_apis_ps16k
+            screen-size: 640x360
+            density: 160
     steps:
       - uses: actions/checkout@v4
 
@@ -435,6 +451,9 @@ jobs:
 
       - name: Boot Android ${{ matrix.api-level }} emulator and run launch + gameplay smoke test
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          TEST_SCREEN_SIZE: ${{ matrix.screen-size }}
+          TEST_SCREEN_DENSITY: ${{ matrix.density }}
         with:
           api-level: ${{ matrix.api-level }}
           arch: ${{ matrix.arch }}
