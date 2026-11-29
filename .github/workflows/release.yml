@@ -479,8 +479,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: emulator-logcat-api${{ matrix.api-level }}
-          path: test-results/logcat-api${{ matrix.api-level }}.txt
+          name: emulator-diagnostics-api${{ matrix.api-level }}
+          path: |
+            test-results/logcat-api${{ matrix.api-level }}.txt
+            test-results/f_*.png
           if-no-files-found: ignore
 
   # ------------------------------------------------------------------

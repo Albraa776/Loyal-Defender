@@ -32,6 +32,11 @@ TEST_SCREEN_SIZE="${TEST_SCREEN_SIZE:-640x360}"
 TEST_SCREEN_DENSITY="${TEST_SCREEN_DENSITY:-160}"
 adb shell wm size "$TEST_SCREEN_SIZE" >/dev/null
 adb shell wm density "$TEST_SCREEN_DENSITY" >/dev/null
+# AVD hardware profiles start in portrait, and resizing the logical display does
+# not reliably rotate the shell input coordinate space. Lock the user rotation
+# to ROTATION_90 (landscape for the emulator's portrait-native panel).
+adb shell settings put system accelerometer_rotation 0
+adb shell settings put system user_rotation 1
 sleep 2
 
 REL="$(adb shell getprop ro.build.version.release | tr -d '\r\n')"
@@ -213,23 +218,23 @@ TRANSITION_MIN=$((TOTAL_PX / 4)) # dim overlay appears/disappears: ~all pixels
 # 1. Welcome -> SETTINGS (dim overlay appears) -> toggle PARTICLES -> Back
 #    The toggle writes save.json immediately (persist.rs SaveData::save).
 # ---------------------------------------------------------------------------
-screencap /tmp/f_welcome.png
-[ -s /tmp/f_welcome.png ] || { emit_err "screencap produced no data"; exit 1; }
+screencap test-results/f_welcome.png
+[ -s test-results/f_welcome.png ] || { emit_err "screencap produced no data"; exit 1; }
 
 adb shell input tap "$SETTINGS_X" "$SETTINGS_Y" || true
 sleep 2
-screencap /tmp/f_settings.png
-assert_changed "Welcome->Settings" "$TRANSITION_MIN" 12 /tmp/f_welcome.png /tmp/f_settings.png
+screencap test-results/f_settings.png
+assert_changed "Welcome->Settings" "$TRANSITION_MIN" 12 test-results/f_welcome.png test-results/f_settings.png
 
 adb shell input tap "$TOGGLE_X" "$TOGGLE_Y" || true
 sleep 1
-screencap /tmp/f_toggled.png
-assert_changed "Particles toggle" 500 0 /tmp/f_settings.png /tmp/f_toggled.png
+screencap test-results/f_toggled.png
+assert_changed "Particles toggle" 500 0 test-results/f_settings.png test-results/f_toggled.png
 
 adb shell input tap "$SETTINGS_BACK_X" "$SETTINGS_BACK_Y" || true
 sleep 2
-screencap /tmp/f_back_welcome.png
-assert_changed "Settings->Welcome" "$TRANSITION_MIN" 12 /tmp/f_toggled.png /tmp/f_back_welcome.png
+screencap test-results/f_back_welcome.png
+assert_changed "Settings->Welcome" "$TRANSITION_MIN" 12 test-results/f_toggled.png test-results/f_back_welcome.png
 
 # ---------------------------------------------------------------------------
 # 2. Persistence assert: the setting value must be written, then survive
