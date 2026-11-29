@@ -337,14 +337,24 @@ jobs:
   # smoke script classifies that case explicitly); API 35 exercises the same
   # 16 KB loader path as a blocking leg. CI artifacts uploaded by the APK job
   # remain unapproved build outputs until all required jobs pass.
+  #
+  # Each leg makes ONE automatic retry on a fresh emulator. The primary
+  # attempt is non-blocking (continue-on-error) so an environment fault does not
+  # keep the job red when the retry passes; the (retry) step below is the
+  # authoritative, blocking attempt. A real app regression fails both attempts
+  # and still blocks the release. scripts/android_smoke_test.sh exits 43 when
+  # fatal-looking logcat is attributed ONLY to other processes (e.g. the
+  # emulator's own system_server), which the retry absorbs.
   # ------------------------------------------------------------------
   smoke-test-android:
     name: Smoke-test APK on Android ${{ matrix.api-level }} (${{ matrix.arch }})
     needs: apk
     runs-on: ubuntu-latest
     # A wedged emulator must never stall the release for hours (API 28 hung
-    # in run 46269187444). The emulator step gets a tighter inner bound.
-    timeout-minutes: 30
+    # in run 46269187444). Two bounded emulator attempts (25 min each) plus
+    # setup must fit inside this job cap; each attempt keeps its own inner
+    # bound, so a hang costs at most one attempt.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -457,12 +467,34 @@ jobs:
           sudo udevadm trigger --name-match=kvm
 
       - name: Boot Android ${{ matrix.api-level }} emulator and run launch + gameplay smoke test
+        id: smoke-primary
         uses: reactivecircus/android-emulator-runner@v2
         timeout-minutes: 25
-        # API 36's google_apis_ps16k image OOMs its own guest on hosted runners
-        # (lowmemorykiller storm, no app crash); keep the run for signal but do
-        # not let an environment OOM block publishing. API 35 covers the same
-        # 16 KB loader path as a blocking leg.
+        # Non-blocking on BOTH axes: API 36's google_apis_ps16k image OOMs its
+        # own guest on hosted runners (lowmemorykiller storm, no app crash) and
+        # every other leg must be allowed to reach the (retry) step when an
+        # emulator fault kills the first attempt.
+        continue-on-error: true
+        env:
+          TEST_SCREEN_SIZE: ${{ matrix.screen-size }}
+          TEST_SCREEN_DENSITY: ${{ matrix.density }}
+        with:
+          api-level: ${{ matrix.api-level }}
+          arch: ${{ matrix.arch }}
+          target: ${{ matrix.target }}
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 3072
+          disable-animations: true
+          script: bash scripts/android_smoke_test.sh
+
+      # One automatic retry on a fresh emulator. failure() covers a failed
+      # prerequisite (the retry then fails fast for the same reason), while the
+      # outcome check is what actually sees a failed `continue-on-error`
+      # primary. The retry is the authoritative attempt: it is blocking for
+      # every leg except API 36, which keeps its documented non-blocking policy.
+      - name: Boot Android ${{ matrix.api-level }} emulator and run launch + gameplay smoke test (retry)
+        if: steps.smoke-primary.outcome != 'skipped' && (failure() || steps.smoke-primary.outcome == 'failure')
+        uses: reactivecircus/android-emulator-runner@v2
+        timeout-minutes: 25
         continue-on-error: ${{ matrix.api-level == 36 }}
         env:
           TEST_SCREEN_SIZE: ${{ matrix.screen-size }}

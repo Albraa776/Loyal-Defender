@@ -10,6 +10,19 @@
 # coordinates fail loudly.
 # Finally asserts the persisted save.json (via adb root — emulator images only,
 # the release APK is not debuggable) and scans logcat once for fatal errors.
+#
+# Exit-code contract:
+#   0   PASSED — also used for the documented upgrade-continuity skip when the
+#       PRIOR published artifact cannot install on this platform at all
+#       (manifest parse, deprecated/older SDK, or missing ABI).
+#   1   the APP under test failed (install, UI/persistence assertion, or a
+#       fatal logcat block attributed to this package).
+#  43   the emulator ENVIRONMENT crashed: fatal-looking logcat exists but is
+#       attributed ONLY to other processes (system_server, ...), never to this
+#       package. The release workflow retries the leg once on a fresh emulator;
+#       a real app regression fails both attempts.
+# Any other status (e.g. 124 from timeout) is an unclassified infrastructure
+# failure.
 set -euo pipefail
 
 PKG="io.github.albraa776.loyaldefender"
@@ -21,6 +34,23 @@ emit_err() {
   # Always stderr: callers such as check_pid run inside command substitutions,
   # where stdout would be captured instead of reaching the CI log.
   echo "::error::$enc" >&2
+}
+
+# Install an APK and classify the result by OUTPUT, not only by exit status.
+# Old adb clients (run 46275607900) exit 0 even when the installer printed
+# "Failure [INSTALL_FAILED_NO_MATCHING_ABIS]"; trusting the exit code let the
+# script continue against a package that was never created and then hang in the
+# section-5 seed. The output is always echoed for the CI log and the helper
+# returns non-zero for any "Failure [" or "adb: failed" line.
+# Usage: adb_install <apk> [adb install option ...]  (e.g. -r)
+adb_install() {
+  local apk="$1" out status=0
+  shift
+  out="$(adb install "$@" "$apk" 2>&1)" || status=$?
+  printf '%s\n' "$out"
+  if [ "$status" -ne 0 ] || printf '%s' "$out" | grep -Eq 'Failure \[|adb: failed'; then
+    return 1
+  fi
 }
 
 APK="$(ls artifacts/Loyal-Defender-v*.apk | head -1)"
@@ -67,7 +97,7 @@ capture_final_logcat() {
   exit "$status"
 }
 trap capture_final_logcat EXIT
-if ! INSTALL_OUT="$(adb install -r "$APK" 2>&1)"; then
+if ! INSTALL_OUT="$(adb_install "$APK" -r 2>&1)"; then
   emit_err "adb install failed on Android $REL (API $SDK): $INSTALL_OUT"
   exit 1
 fi
@@ -91,26 +121,107 @@ adb logcat -c
 # required.
 # PNGTOOL is intentionally word-split on use ("python3 <script>").
 PNGTOOL="python3 $(dirname "$0")/png_band_ae.py"
-FATAL_RE="FATAL EXCEPTION|UnsatisfiedLinkError|SIGSEGV|SIGABRT|panicked at|EGL_BAD"
-# Android 5.0's x86 emulator emits this recoverable renderer diagnostic while
-# creating its initial EGL sync object. Exclude only that platform-generated
-# EGL_BAD_ATTRIBUTE line; EGL errors from the app and all other fatal patterns
-# remain failures.
-IGNORED_EGL_RE="E/EGL_emulation.*eglCreateSyncKHR.*EGL_BAD_ATTRIBUTE"
+
+# Logcat fatal attribution ----------------------------------------------------
+# Emulator libraries emit E/EGL_emulation noise (eglCreateSyncKHR,
+# eglQueryContext, eglMakeCurrent, EGL_BAD_ATTRIBUTE, ...) and crashed
+# system_server tombstones also live in the ring buffers. Neither says anything
+# about this app, so every fatal-looking block is attributed to a PROCESS
+# instead of failing on a blanket regex (run 46275607900: API 35 failed on the
+# emulator's system_server SIGSEGV while the app was healthy).
+#
+# scan_fatal_blocks reads threadtime logcat on stdin and prints one line per
+# fatal block:
+#   APP<TAB><header line>            fatal belongs to this package
+#   ENV<TAB><process><TAB><header>   fatal belongs to another process
+# Blocks start at "FATAL EXCEPTION", "F DEBUG"/"F/DEBUG" (debuggerd tombstone),
+# "Fatal signal", "SIGSEGV"/"SIGABRT"/"signal 11", and collect up to 8
+# continuation lines (stopping early at a blank or ---- separator). Java
+# blocks are attributed strictly by their "Process:" line; tombstones by a
+# "loyaldefender" mention anywhere in the collected block. Rust/native app
+# signatures ("panicked at", "UnsatisfiedLinkError") are APP unconditionally.
+scan_fatal_blocks() {
+  awk '
+  function emit() {
+    if (buf == "") { inblock = 0; return }
+    low = tolower(buf)
+    if (kind == "java") {
+      if (buf ~ /Process: io[.]github[.]albraa776[.]loyaldefender([^A-Za-z0-9_]|$)/) {
+        print "APP\t" header
+      } else {
+        proc = "unknown process"
+        if (match(buf, /Process: [^,]+/)) {
+          proc = substr(buf, RSTART + 9, RLENGTH - 9)
+          gsub(/^[ \t]+|[ \t]+$/, "", proc)
+        }
+        print "ENV\t" proc "\t" header
+      }
+    } else if (low ~ /loyaldefender/) {
+      print "APP\t" header
+    } else {
+      proc = "unknown process"
+      if (match(buf, /name: [^ ]+/)) {
+        proc = substr(buf, RSTART + 6, RLENGTH - 6)
+      } else if (match(buf, /Process: [^,]+/)) {
+        proc = substr(buf, RSTART + 9, RLENGTH - 9)
+        gsub(/^[ \t]+|[ \t]+$/, "", proc)
+      } else if (match(buf, /Cmdline: [^ \n]+/)) {
+        proc = substr(buf, RSTART + 9, RLENGTH - 9)
+      } else if (match(buf, /[tp]id [0-9]+ \([^)]+\)/)) {
+        # libc "Fatal signal ... in tid 553 (system_server), pid 553 (...)":
+        # an emulator crash report with no debuggerd tombstone block.
+        frag = substr(buf, RSTART, RLENGTH)
+        p = index(frag, "(")
+        proc = substr(frag, p + 1, length(frag) - p - 1)
+      }
+      print "ENV\t" proc "\t" header
+    }
+    inblock = 0; buf = ""; n = 0
+  }
+  {
+    line = $0
+    if (inblock) {
+      if (line ~ /^[ \t]*$/ || line ~ /^----/) { emit(); next }
+      buf = buf "\n" line
+      n++
+      if (n >= 8) emit()
+      next
+    }
+    if (line ~ /panicked at/ || line ~ /UnsatisfiedLinkError/) {
+      print "APP\t" line
+      next
+    }
+    if (line ~ /FATAL EXCEPTION/) { kind = "java"; header = line; buf = line; n = 0; inblock = 1; next }
+    if (line ~ /F DEBUG/ || line ~ /F\/DEBUG/) { kind = "debug"; header = line; buf = line; n = 0; inblock = 1; next }
+    if (line ~ /Fatal signal/ || line ~ /SIGSEGV/ || line ~ /SIGABRT/ || line ~ /signal 11/) {
+      kind = "signal"; header = line; buf = line; n = 0; inblock = 1; next
+    }
+  }
+  END { if (inblock) emit() }
+  '
+}
 
 check_fatal_logcat() {
   local stage="$1"
-  local log
-  local fatal
-  log="$(adb logcat -d -t 200000 -b all 2>/dev/null || true)"
-  fatal="$(printf '%s\n' "$log" | grep -E "$FATAL_RE" | grep -Ev "$IGNORED_EGL_RE" || true)"
-  if [ -n "$fatal" ]; then
-    local tail msg
-    tail="$(printf '%s\n' "$fatal" | tail -n 60 || true)"
-    msg="Fatal error in Android $REL logcat after $stage: $tail"
+  local log scan app env_proc msg
+  log="$(timeout 30s adb logcat -d -t 200000 -b all 2>/dev/null || true)"
+  # E/EGL_emulation is emulator library noise, never an app crash: drop every
+  # such line (both threadtime "E EGL_emulation" and brief "E/EGL_emulation").
+  scan="$(printf '%s\n' "$log" | grep -vE 'E[/ ]EGL_emulation' | scan_fatal_blocks || true)"
+  if [ -z "$scan" ]; then
+    return 0
+  fi
+  app="$(printf '%s\n' "$scan" | awk -F'\t' '$1 == "APP" {print $2}' | tail -n 20 || true)"
+  if [ -n "$app" ]; then
+    msg="Fatal error attributed to $PKG in Android $REL (API $SDK) logcat after $stage: $app"
     emit_err "$msg" || echo "$msg" >&2
     exit 1
   fi
+  env_proc="$(printf '%s\n' "$scan" | awk -F'\t' '$1 == "ENV" {print $2; exit}' || true)"
+  [ -n "$env_proc" ] || env_proc="unknown process"
+  msg="emulator environment crashed ($env_proc) — not the app (Android $REL, API $SDK, after $stage); the leg is retried on a fresh emulator"
+  emit_err "$msg" || echo "$msg" >&2
+  exit 43
 }
 
 # Print ONLY the pid on stdout. All diagnostics go to stderr: call sites use
@@ -119,7 +230,13 @@ check_fatal_logcat() {
 check_pid() {
   local stage="$1"
   local pid log oom msg
-  pid="$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r\n' || true)"
+  pid="$(timeout 30s adb shell pidof "$PKG" 2>/dev/null | tr -d '\r\n' || true)"
+  if [ -z "$pid" ]; then
+    # API 21/22 system images ship no `pidof` (run 46275607900:
+    # "/system/bin/sh: pidof: not found"). Fall back to parsing `ps`; its NAME
+    # column may be comm-truncated to 15 chars, so accept that prefix too.
+    pid="$(timeout 30s adb shell ps 2>/dev/null | tr -d '\r' | awk -v pkg="$PKG" 'BEGIN { short = substr(pkg, 1, 15) } $NF == pkg || $NF == short { print $2; exit }' || true)"
+  fi
   if [ -z "$pid" ]; then
     # An app FATAL is the strongest diagnosis; report it first.
     check_fatal_logcat "$stage (process gone)"
@@ -127,7 +244,7 @@ check_pid() {
     # No app FATAL: distinguish an emulator/guest low-memory kill (e.g. API 36
     # google_apis_ps16k on a 2GB emulator) from a silent app exit. The OOM is an
     # environment limit, but the leg still fails.
-    log="$(adb logcat -d -t 200000 -b all 2>/dev/null || true)"
+    log="$(timeout 30s adb logcat -d -t 200000 -b all 2>/dev/null || true)"
     oom="$(printf '%s\n' "$log" | grep -Ei '(lowmemorykiller|lmkd).*(kill|oom|died)' || true)"
     if [ -n "$oom" ]; then
       oom="$(printf '%s\n' "$oom" | tail -n 5 | tr '\n' ' ')"
@@ -143,12 +260,34 @@ check_pid() {
   echo "$pid"
 }
 
+# Classify a FAILED install of the prior published APK. Some old artifacts are
+# simply not installable on newer platforms, which is a property of the old
+# build, not a regression of this release: report the documented notice and
+# exit 0 (upgrade continuity skipped). Every other failure is fatal.
+# The skip list is deliberately explicit: manifest parse failures (v1.0.0 has
+# no android:exported), deprecated/older SDK rejection, and ABI mismatch
+# (v1.0.0 shipped arm ABIs only, so it cannot install on x86 API 21/22 images).
+handle_prior_install_failure() {
+  local out="$1"
+  case "$out" in
+    *INSTALL_PARSE_FAILED_MANIFEST_MALFORMED*|*INSTALL_FAILED_DEPRECATED_SDK_VERSION*|*INSTALL_FAILED_OLDER_SDK*|*INSTALL_FAILED_NO_MATCHING_ABIS*)
+      echo "::notice::prior release $PREVIOUS_APK is not installable on Android $REL (platform restriction on the older artifact); upgrade-continuity check skipped"
+      echo "::notice::Android $REL (API $SDK) emulator smoke test PASSED: gameplay smoke, settings after process restart, zero fatal runtime lines; upgrade-continuity check skipped (prior APK not installable on this platform)."
+      exit 0
+      ;;
+    *)
+      emit_err "Installing prior release $PREVIOUS_APK failed on Android $REL (API $SDK): $out"
+      exit 1
+      ;;
+  esac
+}
+
 # Echo the on-device save.json (empty when missing/unreadable). persist.rs
 # resolves /data/data first, then the /data/user/0 spelling; try both.
 # `|| true` keeps a missing file from tripping `set -o pipefail` before the
 # callers can report the observed save.
 read_save_json() {
-  adb shell "cat '/data/user/0/$PKG/files/save.json' 2>/dev/null || cat '/data/data/$PKG/files/save.json' 2>/dev/null" | tr -d '\r' || true
+  timeout 30s adb shell "cat '/data/user/0/$PKG/files/save.json' 2>/dev/null || cat '/data/data/$PKG/files/save.json' 2>/dev/null" | tr -d '\r' || true
 }
 
 assert_save_present() {
@@ -543,23 +682,13 @@ if [ -z "$PREVIOUS_APK" ] || [ ! -f "$PREVIOUS_APK" ]; then
   exit 1
 fi
 
-adb shell am force-stop "$PKG"
-adb uninstall "$PKG" >/dev/null
-if ! PRIOR_OUT="$(adb install "$PREVIOUS_APK" 2>&1)"; then
-  case "$PRIOR_OUT" in
-    *INSTALL_PARSE_FAILED_MANIFEST_MALFORMED*|*INSTALL_FAILED_DEPRECATED_SDK_VERSION*|*INSTALL_FAILED_OLDER_SDK*)
-      # Older published APKs predate platform requirements (e.g. v1.0.0 has no
-      # android:exported and cannot install on Android 12+). That is a
-      # restriction of the old artifact, not a regression in this release.
-      echo "::notice::prior release $PREVIOUS_APK is not installable on Android $REL (platform restriction on the older artifact); upgrade-continuity check skipped"
-      echo "::notice::Android $REL (API $SDK) emulator smoke test PASSED: gameplay smoke, settings after process restart, zero fatal runtime lines; upgrade-continuity check skipped (prior APK not installable on this platform)."
-      exit 0
-      ;;
-    *)
-      emit_err "Installing prior release $PREVIOUS_APK failed on Android $REL (API $SDK): $PRIOR_OUT"
-      exit 1
-      ;;
-  esac
+timeout 30s adb shell am force-stop "$PKG"
+timeout 30s adb uninstall "$PKG" >/dev/null
+if ! PRIOR_OUT="$(adb_install "$PREVIOUS_APK" 2>&1)"; then
+  # The skip list (manifest parse, deprecated/older SDK, missing ABI) is
+  # handled in one place so all "old artifact cannot install here" cases take
+  # the same notice + success-exit path.
+  handle_prior_install_failure "$PRIOR_OUT"
 fi
 echo "Installed prior release: $PRIOR_OUT"
 
@@ -570,30 +699,30 @@ echo "Installed prior release: $PRIOR_OUT"
 # `name` is the read-through witness because persist.rs defaults it to "".
 DATA_DIR="/data/data/$PKG"
 FILES_DIR="$DATA_DIR/files"
-adb shell pm clear "$PKG" >/dev/null 2>&1 || true
+timeout 30s adb shell pm clear "$PKG" >/dev/null 2>&1 || true
 
 # Resolve the app UID BEFORE creating anything, so a missing files dir is never
 # left root-owned. Primary: `stat` on the package dir (install/pm clear create
 # it owned by the app). Old images may lack `stat`, so fall back to the package
-# manager's numeric userId, then to `ls` owner parsing. Each probe ends in
-# `|| true`: under `set -o pipefail` a missing remote command would otherwise
-# abort the script before the fallbacks run.
-OWNER="$(adb shell "stat -c '%u' '$DATA_DIR'" 2>/dev/null | tr -d '\r\n' || true)"
+# manager's numeric userId, then to `ls` owner parsing. Each probe is bounded by
+# `timeout 30s` and ends in `|| true`: under `set -o pipefail` a missing remote
+# command (or a wedged shell) must not abort before the fallbacks run.
+OWNER="$(timeout 30s adb shell "stat -c '%u' '$DATA_DIR'" 2>/dev/null | tr -d '\r\n' || true)"
 case "$OWNER" in
   ''|*[!0-9]*|0|root|system)
-    OWNER="$(adb shell "dumpsys package '$PKG'" 2>/dev/null | tr -d '\r' | sed -n 's/.*userId=\([0-9][0-9]*\).*/\1/p' | head -n 1 || true)"
+    OWNER="$(timeout 30s adb shell "dumpsys package '$PKG'" 2>/dev/null | tr -d '\r' | sed -n 's/.*userId=\([0-9][0-9]*\).*/\1/p' | head -n 1 || true)"
     ;;
 esac
 case "$OWNER" in
   ''|*[!0-9]*)
-    OWNER="$(adb shell "ls -ldn '$DATA_DIR'" 2>/dev/null | tr -d '\r' | awk '{print $3}' || true)"
+    OWNER="$(timeout 30s adb shell "ls -ldn '$DATA_DIR'" 2>/dev/null | tr -d '\r' | awk '{print $3}' || true)"
     ;;
 esac
 case "$OWNER" in
   ''|*[!0-9]*)
     # Last resort: the `ls -ld` owner name; chown resolves it when passwd has
     # the entry.
-    OWNER="$(adb shell "ls -ld '$DATA_DIR'" 2>/dev/null | tr -d '\r' | awk '{print $3}' || true)"
+    OWNER="$(timeout 30s adb shell "ls -ld '$DATA_DIR'" 2>/dev/null | tr -d '\r' | awk '{print $3}' || true)"
     ;;
 esac
 if [ -z "$OWNER" ]; then
@@ -601,27 +730,35 @@ if [ -z "$OWNER" ]; then
   exit 1
 fi
 
-adb shell mkdir -p "$FILES_DIR"
-adb shell "cat > '$FILES_DIR/save.json'" <<'EOF'
-{"settings":{"master":85,"music":79,"sfx":90,"particles":false},"name":"SmokeUpgrade","scores":[]}
-EOF
+# Seed through a pushed fixture, NOT a stdin heredoc: run 46275607900 showed the
+# heredoc hanging ~19 minutes when the package/data dir did not exist (and old
+# adb clients do not reliably forward stdin). `timeout 30s` bounds every remote
+# shell in this section so a wedged emulator fails fast instead of stalling the
+# pipeline.
+SAVE_FIXTURE="$(mktemp)"
+printf '%s\n' '{"settings":{"master":85,"music":79,"sfx":90,"particles":false},"name":"SmokeUpgrade","scores":[]}' > "$SAVE_FIXTURE"
+timeout 30s adb push "$SAVE_FIXTURE" /data/local/tmp/ld_save_fixture.json
+timeout 30s adb shell "mkdir -p '$FILES_DIR' && cp /data/local/tmp/ld_save_fixture.json '$FILES_DIR/save.json'"
+rm -f "$SAVE_FIXTURE"
 # Files created through the root adb shell are root-owned; hand them back to
 # the package UID (and restore the SELinux app-data label when available) or
 # the app cannot read its own save.
-if ! CHOWN_OUT="$(adb shell "chown -R '$OWNER:$OWNER' '$DATA_DIR'" 2>&1)"; then
+if ! CHOWN_OUT="$(timeout 30s adb shell "chown -R '$OWNER:$OWNER' '$DATA_DIR'" 2>&1)"; then
   emit_err "Could not chown $DATA_DIR to $OWNER on Android $REL (API $SDK): $CHOWN_OUT"
   exit 1
 fi
-adb shell "restorecon -R '$DATA_DIR' 2>/dev/null" || true
-adb shell "chmod 600 '$FILES_DIR/save.json'"
+timeout 30s adb shell "restorecon -R '$DATA_DIR' 2>/dev/null" || true
+timeout 30s adb shell "chmod 600 '$FILES_DIR/save.json'"
 assert_save_present
 assert_particles false
 assert_save_name "SmokeUpgrade"
 
 # Install THIS release over the previous one; success proves package identity
 # (same applicationId + signing certificate). No launch of the prior build.
-adb shell am force-stop "$PKG"
-if ! UPGRADE_OUT="$(adb install -r "$APK" 2>&1)"; then
+# Strict: any install failure here (including ALREADY_EXISTS / signature
+# mismatch) is a release regression, never a skip.
+timeout 30s adb shell am force-stop "$PKG"
+if ! UPGRADE_OUT="$(adb_install "$APK" -r 2>&1)"; then
   emit_err "Installing this APK over $PREVIOUS_APK failed on Android $REL (API $SDK): $UPGRADE_OUT"
   exit 1
 fi
@@ -630,8 +767,8 @@ echo "Updated installed prior release: $UPGRADE_OUT"
 # Launch the CURRENT build and prove it consumed the seeded file rather than
 # falling back to defaults: the file must still exist and particles=false plus
 # name="SmokeUpgrade" must round-trip through SaveData::load.
-adb logcat -c
-START_OUT="$(adb shell am start -W -n "$PKG/.MainActivity" 2>&1 || true)"
+timeout 30s adb logcat -c
+START_OUT="$(timeout 30s adb shell am start -W -n "$PKG/.MainActivity" 2>&1 || true)"
 echo "$START_OUT"
 sleep 5
 check_pid "upgraded release launch" >/dev/null
