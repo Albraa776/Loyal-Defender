@@ -273,4 +273,46 @@ assert_changed "Fire rocket" 2000 8 /tmp/f_playing.png /tmp/f_fired.png
 check_pid "after gameplay taps"
 check_fatal_logcat "the full run"
 
-echo "::notice::Android $REL (API $SDK) emulator smoke test PASSED! PID $PID1, save.json persisted, every scripted tap changed the screen, zero fatal logcat lines."
+# ---------------------------------------------------------------------------
+# 5. Upgrade check: create real save data in the latest published APK, install
+#    this release over it, and confirm the setting survives both installation
+#    and process restart. A package/certificate mismatch or downgrade is fatal.
+# ---------------------------------------------------------------------------
+PREVIOUS_APK="$(find artifacts/previous -maxdepth 1 -name 'Loyal-Defender-v*.apk' -print -quit)"
+if [ -z "$PREVIOUS_APK" ] || [ ! -f "$PREVIOUS_APK" ]; then
+  emit_err "No prior published APK found for upgrade verification"
+  exit 1
+fi
+
+adb shell am force-stop "$PKG"
+adb uninstall "$PKG" >/dev/null
+adb install "$PREVIOUS_APK"
+adb shell pm clear "$PKG" >/dev/null
+adb logcat -c
+START_OUT="$(adb shell am start -W -n "$PKG/.MainActivity" 2>&1 || true)"
+echo "$START_OUT"
+sleep 12
+check_pid "previous release first launch" >/dev/null
+check_fatal_logcat "previous release first launch"
+adb shell input tap "$SETTINGS_X" "$SETTINGS_Y"
+sleep 2
+adb shell input tap "$TOGGLE_X" "$TOGGLE_Y"
+sleep 1
+adb root >/dev/null 2>&1 || true
+sleep 2
+assert_particles false
+
+adb shell am force-stop "$PKG"
+if ! UPGRADE_OUT="$(adb install -r "$APK" 2>&1)"; then
+  emit_err "Installing this APK over $PREVIOUS_APK failed on Android $REL (API $SDK): $UPGRADE_OUT"
+  exit 1
+fi
+echo "Updated installed prior release: $UPGRADE_OUT"
+START_OUT="$(adb shell am start -W -n "$PKG/.MainActivity" 2>&1 || true)"
+echo "$START_OUT"
+sleep 5
+check_pid "upgraded release launch" >/dev/null
+assert_particles false
+check_fatal_logcat "upgraded release launch"
+
+echo "::notice::Android $REL (API $SDK) emulator smoke test PASSED: gameplay smoke, settings after process restart, release upgrade identity and save preservation, zero fatal runtime lines."
