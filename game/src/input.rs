@@ -33,9 +33,22 @@ struct Pointer {
     last_dig_pos: Option<Vec2>,
 }
 
+/// A secondary touch can fire only after it completes as a short, low-motion tap.
+struct SecondaryTap {
+    touch_id: u64,
+    start: Vec2,
+    pos: Vec2,
+    t0: f64,
+}
+
+fn is_clean_tap(held: f64, moved: Vec2, scale: f32) -> bool {
+    held < TAP_WINDOW && moved.length() < 60.0 * scale
+}
+
 #[derive(Default)]
 pub struct InputManager {
     pointer: Option<Pointer>,
+    secondary_taps: Vec<SecondaryTap>,
     /// Pointer-driven walk direction active (toward finger).
     pointer_walk: Option<i8>,
     /// Keyboard walk direction of the last tick (for WalkStop edges).
@@ -79,24 +92,56 @@ impl InputManager {
         let using_touch = !ts.is_empty();
 
         // Multi-touch quality-of-life: while a primary touch is holding to walk,
-        // a quick secondary tap anywhere outside the HUD fires a rocket cleanly.
+        // a short secondary tap fires. Defer the decision until release so a
+        // second finger used to hold or drag cannot fire accidentally.
+        let active_id = self.pointer.as_ref().and_then(|p| p.touch_id);
         if using_touch {
-            if let Some(active_id) = self.pointer.as_ref().and_then(|p| p.touch_id) {
-                for t in &ts {
-                    if t.id != active_id && t.phase == TouchPhase::Started {
-                        let sp = ui::touch_screen_pos(t.position);
-                        if !ignore_rect.is_some_and(|r| r.contains(sp)) {
-                            let wp = view.to_world(sp);
-                            self.intents.push(Input::TapFire { x: wp.x, y: wp.y });
-                        }
+            for t in &ts {
+                if active_id.is_some()
+                    && Some(t.id) != active_id
+                    && t.phase == TouchPhase::Started
+                    && !self.secondary_taps.iter().any(|p| p.touch_id == t.id)
+                {
+                    let sp = ui::touch_screen_pos(t.position);
+                    if !ignore_rect.is_some_and(|r| r.contains(sp)) {
+                        let wp = view.to_world(sp);
+                        self.secondary_taps.push(SecondaryTap {
+                            touch_id: t.id,
+                            start: wp,
+                            pos: wp,
+                            t0: get_time(),
+                        });
                     }
                 }
             }
+            let mut completed = Vec::new();
+            self.secondary_taps.retain_mut(|p| {
+                let Some(t) = ts.iter().find(|t| t.id == p.touch_id) else {
+                    return false;
+                };
+                p.pos = view.to_world(ui::touch_screen_pos(t.position));
+                if matches!(t.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                    if t.phase == TouchPhase::Ended
+                        && is_clean_tap(get_time() - p.t0, p.pos - p.start, scale)
+                    {
+                        completed.push(p.pos);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            self.intents.extend(
+                completed
+                    .into_iter()
+                    .map(|p| Input::TapFire { x: p.x, y: p.y }),
+            );
         }
 
         // Start a new pointer gesture when none is active.
         if self.pointer.is_none() {
             if using_touch {
+                let mut primary_id = None;
                 for t in &ts {
                     if t.phase == TouchPhase::Started {
                         let sp = ui::touch_screen_pos(t.position);
@@ -113,7 +158,26 @@ impl InputManager {
                             dig: false,
                             last_dig_pos: None,
                         });
+                        primary_id = Some(t.id);
                         break;
+                    }
+                }
+                // If several fingers start in the same frame, retain all
+                // non-HUD touches as secondary candidates too.
+                if let Some(primary_id) = primary_id {
+                    for t in &ts {
+                        if t.id != primary_id && t.phase == TouchPhase::Started {
+                            let sp = ui::touch_screen_pos(t.position);
+                            if !ignore_rect.is_some_and(|r| r.contains(sp)) {
+                                let wp = view.to_world(sp);
+                                self.secondary_taps.push(SecondaryTap {
+                                    touch_id: t.id,
+                                    start: wp,
+                                    pos: wp,
+                                    t0: get_time(),
+                                });
+                            }
+                        }
                     }
                 }
             } else if is_mouse_button_pressed(MouseButton::Left) {
@@ -162,8 +226,7 @@ impl InputManager {
             // Release: quick clean tap → fire at the release point.
             let held = get_time() - pointer.t0;
             let moved = pointer.pos - pointer.start;
-            if !pointer.jumped && !pointer.dig && held < TAP_WINDOW && moved.length() < 60.0 * scale
-            {
+            if !pointer.jumped && !pointer.dig && is_clean_tap(held, moved, scale) {
                 self.intents.push(Input::TapFire {
                     x: pointer.pos.x,
                     y: pointer.pos.y,
@@ -316,5 +379,19 @@ impl InputManager {
         self.pointer = None;
         self.pointer_walk = None;
         self.key_dig = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_clean_tap;
+    use macroquad::prelude::Vec2;
+
+    #[test]
+    fn clean_tap_requires_short_hold_and_small_motion() {
+        assert!(is_clean_tap(0.1, Vec2::new(4.0, 3.0), 1.0));
+        assert!(!is_clean_tap(0.3, Vec2::ZERO, 1.0));
+        assert!(!is_clean_tap(0.1, Vec2::new(61.0, 0.0), 1.0));
+        assert!(is_clean_tap(0.1, Vec2::new(61.0, 0.0), 1.1));
     }
 }

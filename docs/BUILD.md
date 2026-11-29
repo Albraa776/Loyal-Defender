@@ -1,23 +1,7 @@
 # Building Loyal Defender
 
-There are two kinds of builds in this project, and they have different rules.
-
-## Local development (host-only, no Android toolchain)
-
-Allowed and encouraged on your machine:
-
-```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo check --workspace
-cargo test --workspace      # includes the core parity suite
-```
-
-Nothing here needs the Android SDK/NDK. `core/` is pure logic;
-`game/` compiles for the host so you can `cargo run` it for desktop debugging
-if you like (not shipped anywhere).
-
-## APK builds: CI only
+All formatting, lint, tests, Android packaging, and emulator validation run in
+GitHub Actions. Do not build or execute the game locally for release evidence.
 
 **Building the APK locally is not supported.** All APK packaging happens in
 GitHub Actions (`.github/workflows/release.yml`), on `ubuntu-latest`. This
@@ -61,27 +45,32 @@ a matching NDK/SDK.
    ABIs `libloyaldefender.so`, 16 KB ELF LOAD alignment, DEX 035, 82 PNGs / 32
    OGGs).
 
-6. **Emulator smoke-test matrix** — the signed APK boots on three emulators
+6. **Emulator smoke-test matrix** — the signed APK boots on seven emulators
    (reactivecircus/android-emulator-runner@v2, KVM udev rule for hardware
    acceleration, `fail-fast: false` so every leg always runs):
 
-   | API | Image                | Purpose                                        |
-   | --- | -------------------- | ---------------------------------------------- |
-   | 22  | default, x86         | minSdk floor (DEX 035, extractNativeLibs path) |
-   | 28  | default, x86_64      | long-lived baseline leg                        |
-   | 34  | google_apis, x86_64  | modern target-SDK behavior (insets, gestures)  |
+   | API | Image                     | Purpose                                   |
+   | --- | ------------------------- | ----------------------------------------- |
+   | 21  | default, x86              | declared minSdk and legacy verifier      |
+   | 22  | default, x86              | previous low-API baseline                 |
+   | 28  | default, x86_64           | Android 9 compatibility                  |
+   | 30  | google_apis, x86_64       | Android 11 platform transition           |
+   | 34  | google_apis, x86_64       | Android 14 insets and gesture behavior   |
+   | 35  | google_apis_ps16k, x86_64 | Android 15 with 16 KB system pages       |
+   | 36  | google_apis_ps16k, x86_64 | Android 16 with 16 KB system pages       |
 
    `scripts/android_smoke_test.sh` drives the real UI on each leg: Welcome →
    SETTINGS → toggle PARTICLES → Back → PLAY → EASY → fire a rocket. After
    every scripted tap it screenshots the device and asserts the screen actually
    changed (ImageMagick `compare -metric AE` with a fuzz margin vs the previous
    frame), re-derives tap coordinates from the app's own layout math, asserts
-   the persisted `save.json` via `adb root` (emulator images only — the release
-   APK is not debuggable), and scans logcat once at exit for
+   the persisted particle setting before and after a process restart via
+   `adb root` (emulator images only — the release APK is not debuggable), and
+   scans logcat for
    `FATAL EXCEPTION | UnsatisfiedLinkError | SIGSEGV | SIGABRT | panicked at | EGL_BAD`.
-   Artifact upload happens inside the build job and does not depend on the
-   emulator legs; publishing a GitHub Release on `v*` tags requires all three
-   legs green.
+   Per-API logcat diagnostics are uploaded for every emulator leg. APK and
+   source workflow artifacts are unapproved build outputs until all required
+   checks pass; publishing on `v*` tags requires all seven legs green.
 
 7. **Outputs** —
    `Loyal-Defender-v{VERSION_NAME}.apk` and
@@ -124,11 +113,13 @@ cargo-quad-apk splices into miniquad's `MainActivity.java` before javac
 `src/ops/build/preprocessor.rs` and `src/ops/build/util.rs`; see
 [APP_PACKAGING_NOTES.md](APP_PACKAGING_NOTES.md)). Two behaviors come from it:
 
-- **Back button never exits the app.** miniquad's default `onBackPressed`
+- **Back button stays inside the game.** miniquad's default `onBackPressed`
   calls `super.onBackPressed()`, which finishes the activity mid-match. The
   injected `dispatchKeyEvent` override intercepts `KEYCODE_BACK`, forwards it
   to the game surface (miniquad maps it to `KeyCode::Back`), and consumes it;
-  Rust pauses/navigates on Back exactly like the pause key.
+  Rust pauses/navigates on Back exactly like the pause key. On the Welcome
+  screen a second Back within 2.5 s exits (first press arms with a hint) —
+  Android builds have no on-screen Exit button.
 - **Display-cutout padding.** miniquad's ResizingLayout pads only system-bar
   insets; the injection also pads `WindowInsets.Type.displayCutout()` (API 30+)
   / `getDisplayCutout()` (API 28–29) so the HUD/title never sit under the

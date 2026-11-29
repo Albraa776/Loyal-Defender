@@ -54,8 +54,8 @@ Details, including the asset pipeline and the one-time keystore story, are in
 [docs/BUILD.md](docs/BUILD.md). Release/tag conventions are in
 [docs/RELEASING.md](docs/RELEASING.md).
 
-Local development is limited to `cargo check`, `cargo clippy`, and
-`cargo test` (no Android toolchain required — the core crate is pure logic).
+All formatting, lint, tests, Android builds, and emulator validation for this
+release are run in GitHub Actions; see [docs/BUILD.md](docs/BUILD.md).
 
 ## Signing (intentionally public keystore)
 

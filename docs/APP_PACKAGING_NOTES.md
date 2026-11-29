@@ -176,7 +176,10 @@ pin: `IMPORTS`, `QUAD_SURFACE_ON_CREATE_INPUT_CONNECTION`,
 **Rust side contract** (`game/src/app.rs`): treat `KeyCode::Back` exactly like
 the pause key while playing (pause overlay; Back again resumes) and as back
 navigation on sub-screens (Difficulty/Settings/Help/Highscores → Welcome,
-GameOver → MENU); on Welcome it does nothing. Back must never exit the app.
+GameOver → MENU). On Welcome (the app root) Back is guarded: the first press
+arms a 2.5 s window with an on-screen hint, and a second press within that
+window exits — mirroring the desktop Exit button, which Android builds do not
+have. A single stray Back press never exits the app.
 
 ## Lazy music memory contract
 
