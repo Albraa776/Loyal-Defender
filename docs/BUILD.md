@@ -65,8 +65,9 @@ a matching NDK/SDK.
    changed (ImageMagick `compare -metric AE` with a fuzz margin vs the previous
    frame), re-derives tap coordinates from the app's own layout math, asserts
    the persisted particle setting before and after a process restart via
-   `adb root` (emulator images only — the release APK is not debuggable), and
-   scans logcat for
+   `adb root` (emulator images only — the release APK is not debuggable), then
+   installs the latest published APK, creates real save data, updates it in
+   place to the candidate, and confirms that save data still loads. It scans logcat for
    `FATAL EXCEPTION | UnsatisfiedLinkError | SIGSEGV | SIGABRT | panicked at | EGL_BAD`.
    Per-API logcat diagnostics are uploaded for every emulator leg. APK and
    source workflow artifacts are unapproved build outputs until all required
