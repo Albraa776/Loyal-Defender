@@ -459,7 +459,7 @@ impl App {
             Screen::Settings => {
                 let l = layout::settings_layout(sw, sh);
                 vec![
-                    ("toggle", probe::WidgetRect::from_rect(l.toggle)),
+                    ("toggle", probe::WidgetRect::from_rect(l.toggle_hit)),
                     ("back", probe::WidgetRect::from_button(&l.back)),
                 ]
             }
@@ -972,7 +972,6 @@ impl App {
             theme::GOLD,
         );
 
-        let mut y = l.slider_y;
         let mut drag_value = None;
         for (i, (label, key)) in [
             ("MASTER VOLUME", VolumeChannel::Master),
@@ -987,14 +986,15 @@ impl App {
                 VolumeChannel::Music => self.save.settings.music,
                 VolumeChannel::Sfx => self.save.settings.sfx,
             };
-            let v = ui::slider(
+            let row = &l.sliders[i];
+            let v = ui::slider_at(
                 &self.assets,
                 label,
-                l.row_x,
-                y,
-                l.slider_w,
+                row.label_y,
+                row.track,
+                row.hit,
                 value,
-                l.slider_font,
+                row.font,
             );
             if v.is_some() {
                 self.hover(20 + i, true);
@@ -1002,7 +1002,6 @@ impl App {
             if let Some(v) = v {
                 drag_value = Some((i, v));
             }
-            y += 60.0 * su;
         }
         if let Some((i, v)) = drag_value {
             self.slider_drag = Some(i);
@@ -1016,11 +1015,11 @@ impl App {
             self.save.save();
         }
 
-        if let Some(new_particles) = ui::toggle(
+        if let Some(new_particles) = ui::toggle_at(
             &self.assets,
             "PARTICLES",
-            l.toggle.x,
-            l.toggle.y,
+            l.toggle_box,
+            l.toggle_hit,
             self.save.settings.particles,
             l.toggle_font,
         ) {

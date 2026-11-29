@@ -327,9 +327,11 @@ impl Button {
         Self { name, cx, cy, size }
     }
 
-    /// Generous hit rect (small screens get extra padding).
+    /// Generous hit rect (small screens get extra padding). The padding stays
+    /// below half of `layout::button_row`'s 0.34*size gap, so neighbouring
+    /// buttons never share tappable area at any supported size.
     pub fn rect(&self) -> Rect {
-        let pad = (self.size * 0.18).max(6.0);
+        let pad = (self.size * 0.16).max(5.0);
         Rect::new(
             self.cx - self.size / 2.0 - pad,
             self.cy - self.size / 2.0 - pad,
@@ -467,25 +469,24 @@ impl TextButton {
 // ---------------------------------------------------------------------------
 // Slider (0..=100)
 
-/// Draw a labeled slider. Returns the new value while the pointer drags it.
-#[allow(clippy::too_many_arguments)]
-pub fn slider(
+/// Draw a labeled slider using geometry produced by `layout.rs`. `label_y` is
+/// the top of the label cell, `track` the drawn rail and `hit` the full drag
+/// area. Returns the new value while the pointer drags inside `hit`.
+pub fn slider_at(
     assets: &Assets,
     label: &str,
-    x: f32,
-    y: f32,
-    w: f32,
+    label_y: f32,
+    track: Rect,
+    hit: Rect,
     value: u32,
     font_size: u16,
 ) -> Option<u32> {
     let u = ui_scale();
-    let track_h = (10.0 * u).max(6.0);
-    let track_y = y + font_size as f32 + 8.0 * u;
     text_plain(
         assets,
         label,
-        x,
-        y + font_size as f32,
+        track.x,
+        label_y + font_size as f32,
         font_size,
         theme::STEEL,
     );
@@ -494,36 +495,34 @@ pub fn slider(
     text_plain(
         assets,
         &val_str,
-        x + w - vdims.width,
-        y + font_size as f32,
+        track.x + track.w - vdims.width,
+        label_y + font_size as f32,
         font_size,
         theme::GOLD_SOFT,
     );
     // Track.
-    let trect = Rect::new(x, track_y, w, track_h);
     draw_rect_rec(
-        Rect::new(x - 2.0, track_y - 2.0, w + 4.0, track_h + 4.0),
+        Rect::new(track.x - 2.0, track.y - 2.0, track.w + 4.0, track.h + 4.0),
         Color::new(0.0, 0.0, 0.0, 0.5),
     );
-    draw_rect_rec(trect, Color::new(0.25, 0.28, 0.30, 1.0));
+    draw_rect_rec(track, Color::new(0.25, 0.28, 0.30, 1.0));
     draw_rect_rec(
-        Rect::new(x, track_y, w * value as f32 / 100.0, track_h),
+        Rect::new(track.x, track.y, track.w * value as f32 / 100.0, track.h),
         theme::OLIVE_BRIGHT,
     );
     draw_rectangle_lines(
-        x - 2.0,
-        track_y - 2.0,
-        w + 4.0,
-        track_h + 4.0,
+        track.x - 2.0,
+        track.y - 2.0,
+        track.w + 4.0,
+        track.h + 4.0,
         1.5,
         theme::PANEL_EDGE,
     );
     // Handle.
-    let hx = x + w * value as f32 / 100.0;
-    let hy = track_y + track_h / 2.0;
+    let hx = track.x + track.w * value as f32 / 100.0;
+    let hy = track.y + track.h / 2.0;
     let handle_r = (11.0 * u).clamp(7.0, 14.0);
-    let grab = Rect::new(hx - 22.0, track_y - 18.0, 44.0, track_h + 36.0);
-    let active = grab.contains(pointer_pos()) && pointer_down();
+    let active = hit.contains(pointer_pos()) && pointer_down();
     draw_circle(
         hx,
         hy,
@@ -535,12 +534,13 @@ pub fn slider(
         },
     );
     draw_circle_lines(hx, hy, handle_r, 1.5, Color::new(0.0, 0.0, 0.0, 0.7));
-    // Interaction: drag anywhere on the track while held.
+    // Interaction: drag anywhere in the row's hit band while held.
     if pointer_down() {
         let p = pointer_pos();
-        let wide = Rect::new(x - 14.0, track_y - 20.0, w + 28.0, track_h + 40.0);
-        if wide.contains(p) {
-            let v = ((p.x - x) / w * 100.0).round().clamp(0.0, 100.0) as u32;
+        if hit.contains(p) {
+            let v = ((p.x - track.x) / track.w * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u32;
             return Some(v);
         }
     }
@@ -555,32 +555,43 @@ pub fn toggle_box_size(font_size: u16) -> f32 {
     (font_size as f32 * 1.25).max(16.0)
 }
 
-/// Draw a toggle row; returns `Some(new_state)` when clicked/tapped this frame.
-pub fn toggle(
+/// Draw a toggle row using geometry produced by `layout.rs`; `box_rect` is the
+/// visible checkbox and `hit` its tap area. Returns `Some(new_state)` when
+/// clicked/tapped this frame.
+pub fn toggle_at(
     assets: &Assets,
     label: &str,
-    x: f32,
-    y: f32,
+    box_rect: Rect,
+    hit: Rect,
     value: bool,
     font_size: u16,
 ) -> Option<bool> {
-    let box_s = toggle_box_size(font_size);
-    let rect = Rect::new(x, y, box_s, box_s);
-    draw_rect_rec(rect, Color::new(0.0, 0.0, 0.0, 0.5));
-    draw_rectangle_lines(rect.x, rect.y, rect.w, rect.h, 2.0, theme::PANEL_EDGE);
+    draw_rect_rec(box_rect, Color::new(0.0, 0.0, 0.0, 0.5));
+    draw_rectangle_lines(
+        box_rect.x,
+        box_rect.y,
+        box_rect.w,
+        box_rect.h,
+        2.0,
+        theme::PANEL_EDGE,
+    );
     if value {
         draw_rect_rec(
-            Rect::new(rect.x + 3.5, rect.y + 3.5, rect.w - 7.0, rect.h - 7.0),
+            Rect::new(
+                box_rect.x + 3.5,
+                box_rect.y + 3.5,
+                box_rect.w - 7.0,
+                box_rect.h - 7.0,
+            ),
             theme::OLIVE_BRIGHT,
         );
     }
-    let hit = Rect::new(x - 6.0, y - 8.0, box_s + 260.0 * ui_scale(), box_s + 16.0);
     let clicked = clicked_simple(hit);
     text_plain(
         assets,
         label,
-        x + box_s + 10.0,
-        y + box_s * 0.80,
+        box_rect.x + box_rect.w + 10.0,
+        box_rect.y + box_rect.h * 0.80,
         font_size,
         theme::STEEL,
     );

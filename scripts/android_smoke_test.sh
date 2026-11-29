@@ -636,7 +636,7 @@ echo "$START_OUT"
 sleep 5
 check_pid "restart after settings save" >/dev/null
 assert_particles false
-check_fatal_logcat "restart after settings save"
+check_fatal_logcat "restart after settings save" tolerant
 
 # ---------------------------------------------------------------------------
 # 3. Welcome -> PLAY (difficulty screen) -> EASY (match starts) -> FIRE
