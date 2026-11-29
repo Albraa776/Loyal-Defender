@@ -29,6 +29,20 @@ fi
 REL="$(adb shell getprop ro.build.version.release | tr -d '\r\n')"
 SDK="$(adb shell getprop ro.build.version.sdk | tr -d '\r\n')"
 echo "Installing $APK on Android $REL (API $SDK)"
+mkdir -p test-results
+LOGCAT_FILE="test-results/logcat-api${SDK}.txt"
+capture_final_logcat() {
+  local status=$?
+  timeout 15s adb logcat -d -t 2000 -v threadtime > "$LOGCAT_FILE" 2>/dev/null || true
+  if [ ! -s "$LOGCAT_FILE" ]; then
+    echo "::warning::No logcat data captured for Android API $SDK"
+    if [ "$status" -eq 0 ]; then
+      status=1
+    fi
+  fi
+  exit "$status"
+}
+trap capture_final_logcat EXIT
 if ! INSTALL_OUT="$(adb install -r "$APK" 2>&1)"; then
   emit_err "adb install failed on Android $REL (API $SDK): $INSTALL_OUT"
   exit 1
@@ -149,7 +163,7 @@ def tap_raw(lx, ly):
 # Welcome row (app.rs:4 buttons incl. PLAY..SETTINGS, cy = sh*0.50).
 s4 = min(62.0 * u, sw * 0.88 / 5.02)
 play_x, play_y = tap_raw(sw / 2.0 - 2.01 * s4, sh * 0.50)
-settings_x, _ = tap_raw(sw / 2.0 - 2.01 * s4 + 3 * 1.34 * s4, sh * 0.50)
+settings_x, settings_y = tap_raw(sw / 2.0 - 2.01 * s4 + 3 * 1.34 * s4, sh * 0.50)
 
 # Difficulty row (5 buttons, Easy = index 1, cy = sh*0.52).
 s5 = min(62.0 * u, sw * 0.88 / 6.36)
