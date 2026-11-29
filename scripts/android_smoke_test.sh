@@ -228,7 +228,11 @@ TRANSITION_MIN=$((TOTAL_PX / 4)) # dim overlay appears/disappears: ~all pixels
 screencap test-results/f_welcome.png
 [ -s test-results/f_welcome.png ] || { emit_err "screencap produced no data"; exit 1; }
 
-tap_screen "$SETTINGS_X" "$SETTINGS_Y" || true
+adb shell input swipe "$SETTINGS_X" "$SETTINGS_Y" "$SETTINGS_X" "$SETTINGS_Y" 800 &
+FIRST_TAP_PID=$!
+sleep 0.2
+screencap test-results/f_touch_held.png
+wait "$FIRST_TAP_PID" || true
 sleep 2
 screencap test-results/f_settings.png
 assert_changed "Welcome->Settings" "$TRANSITION_MIN" 12 test-results/f_welcome.png test-results/f_settings.png
