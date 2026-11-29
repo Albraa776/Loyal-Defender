@@ -47,14 +47,21 @@ adb logcat -c
 # UNQUOTED on use: "magick compare" must word-split into two commands.
 AE_COUNT="$(command -v magick >/dev/null 2>&1 && echo 'magick compare' || echo 'compare')"
 FATAL_RE="FATAL EXCEPTION|UnsatisfiedLinkError|SIGSEGV|SIGABRT|panicked at|EGL_BAD"
+# Android 5.0's x86 emulator emits this recoverable renderer diagnostic while
+# creating its initial EGL sync object. Exclude only that platform-generated
+# EGL_BAD_ATTRIBUTE line; EGL errors from the app and all other fatal patterns
+# remain failures.
+IGNORED_EGL_RE="E/EGL_emulation.*eglCreateSyncKHR.*EGL_BAD_ATTRIBUTE"
 
 check_fatal_logcat() {
   local stage="$1"
   local log
+  local fatal
   log="$(adb logcat -d 2>/dev/null || true)"
-  if echo "$log" | grep -Eq "$FATAL_RE"; then
+  fatal="$(echo "$log" | grep -E "$FATAL_RE" | grep -Ev "$IGNORED_EGL_RE" || true)"
+  if [ -n "$fatal" ]; then
     local tail
-    tail="$(echo "$log" | grep -E "$FATAL_RE|SAPP|AndroidRuntime" | tail -n 60 || true)"
+    tail="$(echo "$fatal" | tail -n 60 || true)"
     emit_err "Fatal error in Android $REL logcat after $stage: $tail"
     exit 1
   fi
