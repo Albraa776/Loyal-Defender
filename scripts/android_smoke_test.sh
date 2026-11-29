@@ -125,7 +125,14 @@ screencap() {
 # phase changes frame-by-frame, so hold each automated tap long enough for the
 # app to observe the pressed state before release.
 tap_screen() {
-  adb shell input swipe "$1" "$2" "$1" "$2" 160
+  local x="$1" y="$2" tx ty
+  case "${TAP_ROTATION:-0}" in
+    90) tx="$y"; ty="$((LW - x))" ;;
+    180) tx="$((LW - x))"; ty="$((LH - y))" ;;
+    270) tx="$((LH - y))"; ty="$x" ;;
+    *) tx="$x"; ty="$y" ;;
+  esac
+  adb shell input swipe "$tx" "$ty" "$tx" "$ty" 160
 }
 
 # Assert two frames differ by at least $2 AE pixels (fuzz $3%); "$1" names the
@@ -228,6 +235,7 @@ TRANSITION_MIN=$((TOTAL_PX / 4)) # dim overlay appears/disappears: ~all pixels
 screencap test-results/f_welcome.png
 [ -s test-results/f_welcome.png ] || { emit_err "screencap produced no data"; exit 1; }
 
+TAP_ROTATION=0
 adb shell input swipe "$SETTINGS_X" "$SETTINGS_Y" "$SETTINGS_X" "$SETTINGS_Y" 800 &
 FIRST_TAP_PID=$!
 sleep 0.2
@@ -235,7 +243,25 @@ screencap test-results/f_touch_held.png
 wait "$FIRST_TAP_PID" || true
 sleep 2
 screencap test-results/f_settings.png
-assert_changed "Welcome->Settings" "$TRANSITION_MIN" 12 test-results/f_welcome.png test-results/f_settings.png
+settings_ae="$($AE_COUNT -metric AE -fuzz 12 test-results/f_welcome.png test-results/f_settings.png null: 2>&1 | tail -n 1 | grep -Eo '[0-9]+' | head -n 1 || true)"
+if [ -z "$settings_ae" ] || [ "$settings_ae" -lt "$TRANSITION_MIN" ]; then
+  for rotation in 90 180 270; do
+    TAP_ROTATION="$rotation"
+    tap_screen "$SETTINGS_X" "$SETTINGS_Y" || true
+    sleep 2
+    screencap test-results/f_settings.png
+    settings_ae="$($AE_COUNT -metric AE -fuzz 12 test-results/f_welcome.png test-results/f_settings.png null: 2>&1 | tail -n 1 | grep -Eo '[0-9]+' | head -n 1 || true)"
+    if [ -n "$settings_ae" ] && [ "$settings_ae" -ge "$TRANSITION_MIN" ]; then
+      echo "Welcome->Settings succeeded with ${rotation}-degree input rotation (AE=$settings_ae)"
+      break
+    fi
+  done
+fi
+if [ -z "$settings_ae" ] || [ "$settings_ae" -lt "$TRANSITION_MIN" ]; then
+  emit_err "Welcome->Settings tap failed in all four display orientations on Android $REL: only ${settings_ae:-0} pixels changed (need >= $TRANSITION_MIN)."
+  exit 1
+fi
+echo "[Welcome->Settings] AE=$settings_ae (min $TRANSITION_MIN, fuzz 12%)"
 
 tap_screen "$TOGGLE_X" "$TOGGLE_Y" || true
 sleep 1
