@@ -88,7 +88,7 @@ impl InputManager {
         view: &WorldView,
         ignore_rect: Option<Rect>,
     ) {
-        let ts = touches();
+        let ts = ui::frame_touches();
         let using_touch = !ts.is_empty();
 
         // Multi-touch quality-of-life: while a primary touch is holding to walk,

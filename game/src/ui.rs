@@ -3,9 +3,58 @@
 //! full `App` access); this module is the reusable widget layer.
 
 use macroquad::prelude::*;
+use std::cell::RefCell;
+use std::collections::HashSet;
 
 use crate::assets::Assets;
 use crate::theme;
+
+struct TouchFrameState {
+    frame_time: f64,
+    active_ids: HashSet<u64>,
+    touches: Vec<Touch>,
+}
+
+thread_local! {
+    static TOUCH_FRAME_STATE: RefCell<TouchFrameState> = RefCell::new(TouchFrameState {
+        frame_time: f64::NAN,
+        active_ids: HashSet::new(),
+        touches: Vec::new(),
+    });
+}
+
+fn normalize_new_touch_moves(snapshot: &mut [Touch], active_ids: &HashSet<u64>) {
+    for touch in snapshot {
+        if touch.phase == TouchPhase::Moved && !active_ids.contains(&touch.id) {
+            touch.phase = TouchPhase::Started;
+        }
+    }
+}
+
+/// Return a stable touch snapshot for the current rendered frame.
+///
+/// Android can deliver a new contact and its first move before Macroquad's
+/// frame loop polls input. In that case the map contains `Moved` for a touch
+/// ID the app has never seen. Promote just that first event to `Started` so
+/// controls still receive the press edge; subsequent movement keeps its phase.
+pub fn frame_touches() -> Vec<Touch> {
+    let frame_time = get_time();
+    TOUCH_FRAME_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.frame_time != frame_time {
+            let mut snapshot = touches();
+            normalize_new_touch_moves(&mut snapshot, &state.active_ids);
+            state.active_ids = snapshot
+                .iter()
+                .filter(|touch| !matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled))
+                .map(|touch| touch.id)
+                .collect();
+            state.touches = snapshot;
+            state.frame_time = frame_time;
+        }
+        state.touches.clone()
+    })
+}
 
 /// Global UI scale: fits cleanly down to compact 320dp phones and scales up on
 /// tablets/desktops.
@@ -136,7 +185,7 @@ pub fn text_plain_centered(
 
 /// Current primary pointer position in logical screen coordinates.
 pub fn pointer_pos() -> Vec2 {
-    let ts = touches();
+    let ts = frame_touches();
     if let Some(t) = ts.iter().find(|t| t.phase == TouchPhase::Started) {
         return touch_screen_pos(t.position);
     }
@@ -155,7 +204,7 @@ pub fn pointer_pos() -> Vec2 {
 
 /// Logical screen position where a press began this frame, if any.
 pub fn pointer_pressed_pos() -> Option<Vec2> {
-    let ts = touches();
+    let ts = frame_touches();
     if !ts.is_empty() {
         return ts
             .iter()
@@ -176,7 +225,7 @@ pub fn pointer_pressed() -> bool {
 
 /// True while the pointer is held down.
 pub fn pointer_down() -> bool {
-    let ts = touches();
+    let ts = frame_touches();
     if !ts.is_empty() {
         return ts
             .iter()
@@ -187,7 +236,7 @@ pub fn pointer_down() -> bool {
 
 /// True when there are no touches (i.e. mouse hover can exist).
 pub fn hover_available() -> bool {
-    touches().is_empty()
+    frame_touches().is_empty()
 }
 
 fn clicked_simple(rect: Rect) -> bool {
@@ -515,4 +564,39 @@ pub fn pause_button(assets: &Assets, cx: f32, cy: f32, size: f32) -> bool {
         theme::STEEL,
     );
     clicked_simple(hit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_new_touch_moves;
+    use macroquad::input::{Touch, TouchPhase};
+    use macroquad::math::vec2;
+    use std::collections::HashSet;
+
+    #[test]
+    fn first_moved_frame_for_new_id_becomes_press() {
+        let mut snapshot = vec![Touch {
+            id: 7,
+            phase: TouchPhase::Moved,
+            position: vec2(10.0, 20.0),
+        }];
+
+        normalize_new_touch_moves(&mut snapshot, &HashSet::new());
+
+        assert_eq!(snapshot[0].phase, TouchPhase::Started);
+    }
+
+    #[test]
+    fn existing_touch_movement_does_not_repeat_press() {
+        let mut snapshot = vec![Touch {
+            id: 7,
+            phase: TouchPhase::Moved,
+            position: vec2(10.0, 20.0),
+        }];
+        let active = HashSet::from([7]);
+
+        normalize_new_touch_moves(&mut snapshot, &active);
+
+        assert_eq!(snapshot[0].phase, TouchPhase::Moved);
+    }
 }
