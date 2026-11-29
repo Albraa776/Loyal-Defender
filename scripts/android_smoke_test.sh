@@ -33,6 +33,9 @@ if ! INSTALL_OUT="$(adb install -r "$APK" 2>&1)"; then
   emit_err "adb install failed on Android $REL (API $SDK): $INSTALL_OUT"
   exit 1
 fi
+# This job verifies a clean first launch; later steps explicitly exercise saved
+# settings across process death. Upgrade continuity is checked separately.
+adb shell pm clear "$PKG" >/dev/null
 adb logcat -c
 
 # ---------------------------------------------------------------------------
@@ -67,6 +70,17 @@ check_pid() {
     exit 1
   fi
   echo "$pid"
+}
+
+assert_particles() {
+  local want="$1"
+  local save
+  save="$(adb shell "cat '/data/user/0/$PKG/files/save.json' 2>/dev/null || cat '/data/data/$PKG/files/save.json' 2>/dev/null" | tr -d '\r')"
+  if ! printf '%s' "$save" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["settings"]["particles"] is (sys.argv[1] == "true")' "$want"; then
+    emit_err "Expected persisted particles=$want in save.json on Android $REL (API $SDK); observed: $save"
+    exit 1
+  fi
+  echo "save.json particles=$want verified"
 }
 
 screencap() {
@@ -189,9 +203,9 @@ screencap /tmp/f_back_welcome.png
 assert_changed "Settings->Welcome" "$TRANSITION_MIN" 12 /tmp/f_toggled.png /tmp/f_back_welcome.png
 
 # ---------------------------------------------------------------------------
-# 2. Persistence assert: save.json must exist after the settings write.
-#    The release APK is not debuggable, so use adb root (supported on the
-#    emulator images this job uses: default x86/x86_64 and google_apis).
+# 2. Persistence assert: the setting value must be written, then survive
+#    process death and a fresh Activity launch. The release APK is not
+#    debuggable, so use adb root (supported by the emulator images).
 # ---------------------------------------------------------------------------
 adb root >/dev/null 2>&1 || true
 sleep 2
@@ -204,7 +218,15 @@ if [ "$saved" != "present" ]; then
   emit_err "save.json was not persisted after the settings save (Android $REL). persist.rs data_dir() or the Android files dir resolution is broken."
   exit 1
 fi
-echo "save.json persisted OK"
+assert_particles false
+
+adb shell am force-stop "$PKG"
+START_OUT="$(adb shell am start -W -n "$PKG/.MainActivity" 2>&1 || true)"
+echo "$START_OUT"
+sleep 5
+check_pid "restart after settings save" >/dev/null
+assert_particles false
+check_fatal_logcat "restart after settings save"
 
 # ---------------------------------------------------------------------------
 # 3. Welcome -> PLAY (difficulty screen) -> EASY (match starts) -> FIRE

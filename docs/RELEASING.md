@@ -15,7 +15,7 @@ Releases are fully automated. There is no manual build or manual signing.
 Every run uploads:
 
 - `Loyal-Defender-v{VERSION_NAME}.apk` — signed universal APK
-  (arm64-v8a + armeabi-v7a + x86_64)
+  (arm64-v8a + armeabi-v7a + x86_64 + x86)
 - `Loyal-Defender-source-v{VERSION_NAME}.zip` — source archive (`git archive`
   of HEAD; tracked files only)
 
@@ -39,7 +39,7 @@ Tag runs additionally publish a GitHub Release with both files attached.
 4. Wait for `release.yml` to finish; the release appears under
    <https://github.com/Albraa776/Loyal-Defender/releases> with the APK and
    source ZIP attached. Tag builds additionally gate on the emulator smoke-test
-   matrix (API 22 / 28 / 34; see [BUILD.md](BUILD.md)) — all three legs must
+   matrix (API 21 / 22 / 28 / 30 / 34 / 35 / 36; see [BUILD.md](BUILD.md)) — all seven legs must
    pass before the GitHub Release is published.
 5. Smoke-test: install the APK over the previous version on a real device
    (must update in place — that is what the public keystore guarantees, plus a

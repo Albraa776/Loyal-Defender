@@ -4,8 +4,9 @@ name: Release (APK + source ZIP)
 # and a source ZIP on every push to main, manual dispatch, and v* tags.
 # Verifies APK integrity (manifest, DEX 035 for API 21+, 16 KB ELF alignment,
 # matching native library names, audio/art assets) and boots it on an emulator
-# matrix — Android 5.1 (API 22 x86), Android 9 (API 28 x86_64) and Android 14
-# (API 34 x86_64, google_apis) — driving the real UI and asserting zero fatal
+# matrix — API 21/22 floor coverage, API 28/30 compatibility transitions, and
+# APIs 34/35/36 modern runtimes (including a 16 KB page-size system image) —
+# driving the UI and checking settings persistence/process restart plus fatal
 # errors (scripts/android_smoke_test.sh).
 # Tag pushes additionally publish a GitHub Release with both files attached.
 # See docs/BUILD.md and docs/RELEASING.md.
@@ -253,6 +254,8 @@ jobs:
           # 1. Verify badging & manifest attributes
           BADGING="$("$AAPT2" dump badging "$APK")"
           echo "$BADGING" | grep -q "package: name='io.github.albraa776.loyaldefender'" || { echo "::error::Wrong package name in badging"; exit 1; }
+          echo "$BADGING" | grep -Fq "versionCode='${{ steps.version.outputs.code }}' versionName='${{ steps.version.outputs.name }}'" || { echo "::error::APK version metadata does not match version.properties (expected code ${{ steps.version.outputs.code }}, name ${{ steps.version.outputs.name }})"; exit 1; }
+          echo "$BADGING" | grep -Fq "application-label:'Loyal Defender'" || { echo "::error::Wrong APK application label"; exit 1; }
           echo "$BADGING" | grep -Eq "(minSdkVersion|sdkVersion):'21'" || { echo "::error::Missing minSdkVersion 21"; exit 1; }
           echo "$BADGING" | grep -q "targetSdkVersion:'35'" || { echo "::error::Missing targetSdkVersion 35"; exit 1; }
           echo "$BADGING" | grep -Eq "uses-gl-es: *'0x0*20000'" || { echo "::error::Missing uses-gl-es 2.0 (got: $(echo "$BADGING" | grep -i gl | tr '\n' ' '))"; exit 1; }
@@ -322,18 +325,12 @@ jobs:
           if-no-files-found: error
 
   # ------------------------------------------------------------------
-  # Real emulator smoke tests: lowest supported API (22, x86), the long-lived
-  # API 28 leg, and a modern API 34 (x86_64, google_apis) — all on ubuntu.
-  #
-  # Blocking semantics (pragmatic call): artifact upload happens INSIDE the
-  # `apk` job and does not depend on this job, so green artifacts always
-  # upload even if an emulator leg flakes. Publishing a GitHub Release (v*
-  # tags) DOES require every emulator leg to pass (fail-fast: false so all
-  # three always run to completion and one flaky API never masks another).
-  # If an emulator image ever proves chronically flaky upstream, the minimal
-  # change is `continue-on-error: true` on this job — artifacts still upload,
-  # but releases would then publish without that leg's green light, so only
-  # do it deliberately.
+  # Real emulator smoke tests cover the declared API 21 floor, the prior API
+  # 22 floor leg, Android 9, the API 30 storage transition, and Android 14–16.
+  # API 21 uses the available x86 image; later API levels use x86_64. API 35
+  # and 36 use Google's 16 KB page-size images to exercise modern loader paths.
+  # Release publication requires every leg to pass. CI artifacts uploaded by
+  # the APK job remain unapproved build outputs until all required jobs pass.
   # ------------------------------------------------------------------
   smoke-test-android:
     name: Smoke-test APK on Android ${{ matrix.api-level }} (${{ matrix.arch }})
@@ -343,7 +340,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Android 5.1 — the minSdk floor (DEX 035, extractNativeLibs path).
+          # Android 5.0 — the declared minSdk floor (DEX 035, old verifier path).
+          - api-level: 21
+            arch: x86
+            target: default
+          # Android 5.1 — retain the previously tested old-runtime leg.
           - api-level: 22
             arch: x86
             target: default
@@ -351,10 +352,21 @@ jobs:
           - api-level: 28
             arch: x86_64
             target: default
+          # Android 11 — scoped-storage and platform behavior transition.
+          - api-level: 30
+            arch: x86_64
+            target: google_apis
           # Android 14 — modern target SDK behavior (insets, back gesture).
           - api-level: 34
             arch: x86_64
             target: google_apis
+          # Android 15/16 — 16 KB page-size emulator images.
+          - api-level: 35
+            arch: x86_64
+            target: google_apis_ps16k
+          - api-level: 36
+            arch: x86_64
+            target: google_apis_ps16k
     steps:
       - uses: actions/checkout@v4
 
@@ -379,6 +391,20 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           script: bash scripts/android_smoke_test.sh
+
+      - name: Capture emulator logcat
+        if: always()
+        run: |
+          mkdir -p test-results
+          adb logcat -d -v threadtime > "test-results/logcat-api${{ matrix.api-level }}.txt" || true
+
+      - name: Upload emulator diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-logcat-api${{ matrix.api-level }}
+          path: test-results/logcat-api${{ matrix.api-level }}.txt
+          if-no-files-found: ignore
 
   # ------------------------------------------------------------------
   # GitHub Release (tag pushes only — gated on APK verification + all
