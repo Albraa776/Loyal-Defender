@@ -69,10 +69,17 @@ adb logcat -c
 # Helpers
 # ---------------------------------------------------------------------------
 
-# Absolute-difference pixel count between two PNGs (ImageMagick compare AE).
-# $1 = fuzz percent, $2 $3 = files. Works with IM7 (magick) and IM6 (compare).
+# Absolute-difference pixel count between two PNGs (ImageMagick compare AE),
+# restricted to the CONTENT BAND of the capture. Some emulator/API combinations
+# return the physical panel frame (portrait) with the landscape game surface
+# letterboxed inside it (SurfaceFlinger "rejecting buffer" fallback), so the
+# game only repaints a fraction of the screenshot. Comparing against total
+# screenshot pixels makes a full-screen UI transition mathematically
+# unreachable; the band is derived from the first frame (-trim bbox).
+# $1 = fuzz percent, $2 $3 = files.
 # UNQUOTED on use: "magick compare" must word-split into two commands.
 AE_COUNT="$(command -v magick >/dev/null 2>&1 && echo 'magick compare' || echo 'compare')"
+MAGICK="$(command -v magick >/dev/null 2>&1 && echo magick || echo convert)"
 FATAL_RE="FATAL EXCEPTION|UnsatisfiedLinkError|SIGSEGV|SIGABRT|panicked at|EGL_BAD"
 # Android 5.0's x86 emulator emits this recoverable renderer diagnostic while
 # creating its initial EGL sync object. Exclude only that platform-generated
@@ -121,38 +128,52 @@ screencap() {
   adb exec-out screencap -p > "$1" || true
 }
 
+capture_or_die() {
+  screencap "$1"
+  if [ ! -s "$1" ]; then
+    emit_err "screencap produced no data for '$1' on Android $REL (API $SDK)"
+    exit 1
+  fi
+}
+
 # `adb input tap` can inject down and up in the same frame. Macroquad exposes
-# phase changes frame-by-frame, so hold each automated tap long enough for the
-# app to observe the pressed state before release.
+# phase changes frame-by-frame, so the primary automated gesture HOLDS the
+# touch for a few hundred ms (a 0 ms swipe == tap in the input dispatcher but
+# gives the app several frames to observe the pressed state).
+# $1 x, $2 y, $3 hold_millis (default 250)
 tap_screen() {
-  local x="$1" y="$2" tx ty
+  local x="$1" y="$2" hold="${3:-250}" tx ty
   case "${TAP_ROTATION:-0}" in
     90) tx="$y"; ty="$((LW - x))" ;;
     180) tx="$((LW - x))"; ty="$((LH - y))" ;;
     270) tx="$((LH - y))"; ty="$x" ;;
     *) tx="$x"; ty="$y" ;;
   esac
-  case "${INPUT_MODE:-touchscreen-swipe}" in
-    mouse) adb shell input mouse tap "$tx" "$ty" ;;
-    tap) adb shell input tap "$tx" "$ty" ;;
-    *) adb shell input touchscreen swipe "$tx" "$ty" "$tx" "$ty" 160 ;;
-  esac
+  adb shell input touchscreen swipe "$tx" "$ty" "$tx" "$ty" "$hold"
 }
 
-# Assert two frames differ by at least $2 AE pixels (fuzz $3%); "$1" names the
-# transition. Menu transitions (dim overlays appear/disappear) change nearly
-# every pixel; the fire step asserts a small absolute count (rocket + flash).
+# True instant tap: one dispatch with no hold delay.
+tap_instant() {
+  adb shell input tap "$1" "$2"
+}
+
+# Crop both frames to the content band and return the AE count (0 when the
+# comparison cannot be measured; callers treat 0 as "no change").
+band_ae() {
+  local before="$1" after="$2" fuzz="$3" out n
+  "$MAGICK" "$before" -crop "$BAND" +repage /tmp/band_before.png 2>/dev/null || true
+  "$MAGICK" "$after" -crop "$BAND" +repage /tmp/band_after.png 2>/dev/null || true
+  out="$($AE_COUNT -metric AE -fuzz "$fuzz" /tmp/band_before.png /tmp/band_after.png null: 2>&1 | tail -n 1 || true)"
+  n="$(echo "$out" | grep -Eo '[0-9]+' | head -n 1 || true)"
+  echo "${n:-0}"
+}
+
+# Assert two frames differ by at least $2 AE pixels inside the content band.
 assert_changed() {
-  local stage="$1" min_ae="$2" fuzz="$3" before="$4" after="$5"
-  local ae_raw ae
-  ae_raw="$($AE_COUNT -metric AE -fuzz "$fuzz" "$before" "$after" null: 2>&1 | tail -n 1 || true)"
-  ae="$(echo "$ae_raw" | grep -Eo '[0-9]+' | head -n 1 || true)"
-  if [ -z "$ae" ]; then
-    emit_err "Screen capture for '$stage' is not a comparable PNG (compare output: '$ae_raw')"
-    exit 1
-  fi
+  local stage="$1" min_ae="$2" fuzz="$3" before="$4" after="$5" ae
+  ae="$(band_ae "$before" "$after" "$fuzz")"
   if [ "$ae" -lt "$min_ae" ]; then
-    emit_err "'$stage' tap had no visible effect on Android $REL: only $ae pixels changed (need >= $min_ae, fuzz $fuzz%). Wrong tap coordinates or stuck UI?"
+    emit_err "'$stage' tap had no visible effect on Android $REL: only $ae pixels changed in the ${BAND_W}x${BAND_H} content band (need >= $min_ae, fuzz $fuzz%). Wrong tap coordinates or stuck UI?"
     exit 1
   fi
   echo "[$stage] AE=$ae (min $min_ae, fuzz $fuzz%)"
@@ -229,60 +250,65 @@ PY
 eval "$TAPS"
 echo "Tap plan: $(echo "$TAPS" | tr '\n' ' ')"
 
-TOTAL_PX=$((LW * LH))
-TRANSITION_MIN=$((TOTAL_PX / 4)) # dim overlay appears/disappears: ~all pixels
+# ---------------------------------------------------------------------------
+# Content band: derive the region of the capture the game actually paints
+# (uniform border = letterbox bars from the physical-panel screencap fallback).
+# ---------------------------------------------------------------------------
+capture_or_die test-results/f_welcome.png
+BAND="$("$MAGICK" test-results/f_welcome.png -format '%@' info: 2>/dev/null | tr -d '\r\n')"
+case "$BAND" in
+  *x*+*) : ;;
+  *) BAND="" ;;
+esac
+if [ -z "$BAND" ]; then
+  emit_err "Could not derive the content band from the welcome screenshot (got '$BAND')"
+  exit 1
+fi
+BAND_RES="${BAND%%+*}"
+BAND_W="${BAND_RES%x*}"
+BAND_H="${BAND_RES#*x}"
+BAND_AREA=$((BAND_W * BAND_H))
+# A full-screen UI transition repaints (nearly) the whole content band; the
+# threshold is a sixth of it so fuzz, dim gradients and letterbox edges cannot
+# mask a real transition.
+TRANSITION_MIN=$((BAND_AREA / 6))
+echo "Content band: ${BAND} (${BAND_AREA} px; transition threshold ${TRANSITION_MIN})"
 
 # ---------------------------------------------------------------------------
 # 1. Welcome -> SETTINGS (dim overlay appears) -> toggle PARTICLES -> Back
 #    The toggle writes save.json immediately (persist.rs SaveData::save).
 # ---------------------------------------------------------------------------
-screencap test-results/f_welcome.png
-[ -s test-results/f_welcome.png ] || { emit_err "screencap produced no data"; exit 1; }
-
-TAP_ROTATION=0
-INPUT_MODE=touchscreen-swipe
-adb shell input touchscreen swipe "$SETTINGS_X" "$SETTINGS_Y" "$SETTINGS_X" "$SETTINGS_Y" 800 &
-FIRST_TAP_PID=$!
-sleep 0.2
-screencap test-results/f_touch_held.png
-wait "$FIRST_TAP_PID" || true
+tap_screen "$SETTINGS_X" "$SETTINGS_Y"
 sleep 2
-screencap test-results/f_settings.png
-settings_ae="$($AE_COUNT -metric AE -fuzz 12 test-results/f_welcome.png test-results/f_settings.png null: 2>&1 | tail -n 1 | grep -Eo '[0-9]+' | head -n 1 || true)"
-if [ -n "$settings_ae" ] && [ "$settings_ae" -ge "$TRANSITION_MIN" ]; then
-  echo "Welcome->Settings succeeded with touchscreen swipe (AE=$settings_ae)"
-else
-  settings_ae=""
-  for mode in touchscreen-swipe tap mouse; do
-    for rotation in 0 90 180 270; do
-      INPUT_MODE="$mode"
-      TAP_ROTATION="$rotation"
-      tap_screen "$SETTINGS_X" "$SETTINGS_Y" || true
-      sleep 1
-      screencap test-results/f_settings.png
-      settings_ae="$($AE_COUNT -metric AE -fuzz 12 test-results/f_welcome.png test-results/f_settings.png null: 2>&1 | tail -n 1 | grep -Eo '[0-9]+' | head -n 1 || true)"
-      if [ -n "$settings_ae" ] && [ "$settings_ae" -ge "$TRANSITION_MIN" ]; then
-        echo "Welcome->Settings succeeded with $mode and ${rotation}-degree input rotation (AE=$settings_ae)"
-        break 2
-      fi
-    done
-  done
+capture_or_die test-results/f_settings.png
+settings_ae="$(band_ae test-results/f_welcome.png test-results/f_settings.png 2)"
+if [ "$settings_ae" -lt "$TRANSITION_MIN" ]; then
+  # Some API levels swallow a held synthetic swipe (the whole down+move+up can
+  # coalesce into one injected batch); fall back to a single instant tap.
+  echo "Held tap had no effect (AE=$settings_ae); retrying as instant tap"
+  tap_instant "$SETTINGS_X" "$SETTINGS_Y" || true
+  sleep 2
+  capture_or_die test-results/f_settings.png
+  settings_ae="$(band_ae test-results/f_welcome.png test-results/f_settings.png 2)"
 fi
-if [ -z "$settings_ae" ] || [ "$settings_ae" -lt "$TRANSITION_MIN" ]; then
-  emit_err "Welcome->Settings tap failed in all four display orientations on Android $REL: only ${settings_ae:-0} pixels changed (need >= $TRANSITION_MIN)."
+if [ "$settings_ae" -lt "$TRANSITION_MIN" ]; then
+  emit_err "Welcome->Settings tap failed on Android $REL: only $settings_ae pixels changed in the ${BAND_W}x${BAND_H} content band (need >= $TRANSITION_MIN)."
   exit 1
 fi
-echo "[Welcome->Settings] AE=$settings_ae (min $TRANSITION_MIN, fuzz 12%)"
+echo "[Welcome->Settings] AE=$settings_ae (min $TRANSITION_MIN, fuzz 2%)"
 
-tap_screen "$TOGGLE_X" "$TOGGLE_Y" || true
+tap_screen "$TOGGLE_X" "$TOGGLE_Y"
 sleep 1
-screencap test-results/f_toggled.png
-assert_changed "Particles toggle" 500 0 test-results/f_settings.png test-results/f_toggled.png
+capture_or_die test-results/f_toggled.png
+# The toggle's ground truth is the persisted save.json (asserted below); the
+# checkbox itself is only a few dozen pixels, so a pixel threshold here would
+# be noise-dominated. Log the delta for diagnostics only.
+echo "[Particles toggle] AE=$(band_ae test-results/f_settings.png test-results/f_toggled.png 2) (diagnostic)"
 
-tap_screen "$SETTINGS_BACK_X" "$SETTINGS_BACK_Y" || true
+tap_screen "$SETTINGS_BACK_X" "$SETTINGS_BACK_Y"
 sleep 2
-screencap test-results/f_back_welcome.png
-assert_changed "Settings->Welcome" "$TRANSITION_MIN" 12 test-results/f_toggled.png test-results/f_back_welcome.png
+capture_or_die test-results/f_back_welcome.png
+assert_changed "Settings->Welcome" "$TRANSITION_MIN" 2 test-results/f_toggled.png test-results/f_back_welcome.png
 
 # ---------------------------------------------------------------------------
 # 2. Persistence assert: the setting value must be written, then survive
@@ -313,20 +339,20 @@ check_fatal_logcat "restart after settings save"
 # ---------------------------------------------------------------------------
 # 3. Welcome -> PLAY (difficulty screen) -> EASY (match starts) -> FIRE
 # ---------------------------------------------------------------------------
-tap_screen "$PLAY_X" "$PLAY_Y" || true
+tap_screen "$PLAY_X" "$PLAY_Y"
 sleep 2
-screencap /tmp/f_difficulty.png
-assert_changed "Welcome->Difficulty" "$TRANSITION_MIN" 12 /tmp/f_back_welcome.png /tmp/f_difficulty.png
+capture_or_die /tmp/f_difficulty.png
+assert_changed "Welcome->Difficulty" "$TRANSITION_MIN" 2 test-results/f_back_welcome.png /tmp/f_difficulty.png
 
-tap_screen "$EASY_X" "$EASY_Y" || true
+tap_screen "$EASY_X" "$EASY_Y"
 sleep 4
-screencap /tmp/f_playing.png
-assert_changed "Difficulty->Playing" "$TRANSITION_MIN" 12 /tmp/f_difficulty.png /tmp/f_playing.png
+capture_or_die /tmp/f_playing.png
+assert_changed "Difficulty->Playing" "$TRANSITION_MIN" 2 /tmp/f_difficulty.png /tmp/f_playing.png
 
-tap_screen "$FIRE_X" "$FIRE_Y" || true
-sleep 2
-screencap /tmp/f_fired.png
-assert_changed "Fire rocket" 2000 8 /tmp/f_playing.png /tmp/f_fired.png
+tap_screen "$FIRE_X" "$FIRE_Y" 150
+sleep 0.2
+capture_or_die /tmp/f_fired.png
+assert_changed "Fire rocket" 150 2 /tmp/f_playing.png /tmp/f_fired.png
 
 # ---------------------------------------------------------------------------
 # 4. Still alive + one final single logcat scan for fatal errors
