@@ -365,41 +365,51 @@ jobs:
             target: default
             screen-size: 640x360
             density: 160
+            memory: 3072
           # Android 5.1 — retain the previously tested old-runtime leg.
           - api-level: 22
             arch: x86
             target: default
             screen-size: 640x360
             density: 160
+            memory: 3072
           # Android 9 — the original smoke-test leg, kept.
           - api-level: 28
             arch: x86_64
             target: default
             screen-size: 640x360
             density: 160
+            memory: 3072
           # Android 11 — scoped-storage and platform behavior transition.
           - api-level: 30
             arch: x86_64
             target: google_apis
             screen-size: 640x360
             density: 160
+            memory: 3072
           # Android 14 — modern target SDK behavior (insets, back gesture).
           - api-level: 34
             arch: x86_64
             target: google_apis
             screen-size: 1280x720
             density: 320
-          # Android 15/16 — 16 KB page-size emulator images.
+            memory: 3072
+          # Android 15/16 — 16 KB page-size emulator images. These guests are
+          # memory-hungry on hosted runners; give them the largest guest RAM
+          # that fits the host and treat late environment crashes tolerantly
+          # (scripts/android_smoke_test.sh "tolerant" logcat mode).
           - api-level: 35
             arch: x86_64
             target: google_apis_ps16k
             screen-size: 640x360
             density: 160
+            memory: 4096
           - api-level: 36
             arch: x86_64
             target: google_apis_ps16k
             screen-size: 640x360
             density: 160
+            memory: 4096
     steps:
       - uses: actions/checkout@v4
 
@@ -482,7 +492,7 @@ jobs:
           api-level: ${{ matrix.api-level }}
           arch: ${{ matrix.arch }}
           target: ${{ matrix.target }}
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 3072
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory ${{ matrix.memory }}
           disable-animations: true
           script: bash scripts/android_smoke_test.sh
 
@@ -503,7 +513,7 @@ jobs:
           api-level: ${{ matrix.api-level }}
           arch: ${{ matrix.arch }}
           target: ${{ matrix.target }}
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 3072
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory ${{ matrix.memory }}
           disable-animations: true
           script: bash scripts/android_smoke_test.sh
 
