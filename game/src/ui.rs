@@ -3,7 +3,7 @@
 //! full `App` access); this module is the reusable widget layer.
 
 use macroquad::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
 use crate::assets::Assets;
@@ -21,6 +21,19 @@ thread_local! {
         active_ids: HashSet::new(),
         touches: Vec::new(),
     });
+    /// Logical position where the current pointer press began. Captured lazily
+    /// on the first frame the app observes the press, because held synthetic
+    /// swipes may never deliver a distinct `Started` edge.
+    static PRESS_ORIGIN: Cell<Option<Vec2>> = const { Cell::new(None) };
+    /// Set by the first widget that activated for the current press, so the
+    /// release (or an overlapping neighbour) cannot fire a second action.
+    static PRESS_CLAIMED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Clear the per-press latch once no touch/mouse button remains down.
+fn reset_press_latch() {
+    PRESS_ORIGIN.with(|origin| origin.set(None));
+    PRESS_CLAIMED.with(|claimed| claimed.set(false));
 }
 
 fn normalize_new_touch_moves(snapshot: &mut [Touch], active_ids: &HashSet<u64>) {
@@ -51,16 +64,24 @@ pub fn frame_touches() -> Vec<Touch> {
                 .collect();
             state.touches = snapshot;
             state.frame_time = frame_time;
+            if state.active_ids.is_empty() && !is_mouse_button_down(MouseButton::Left) {
+                reset_press_latch();
+            }
         }
         state.touches.clone()
     })
 }
 
-/// Global UI scale: fits cleanly down to compact 320dp phones and scales up on
-/// tablets/desktops.
-pub fn ui_scale() -> f32 {
-    let s = (screen_width() / 800.0).min(screen_height() / 480.0);
+/// Pure UI scale for explicit logical screen dimensions: fits cleanly down to
+/// compact 320dp phones and scales up on tablets/desktops.
+pub fn ui_scale_for(sw: f32, sh: f32) -> f32 {
+    let s = (sw / 800.0).min(sh / 480.0);
     s.clamp(0.55, 2.0)
+}
+
+/// Global UI scale for the current window (see [`ui_scale_for`]).
+pub fn ui_scale() -> f32 {
+    ui_scale_for(screen_width(), screen_height())
 }
 
 /// Convert a raw `macroquad::input::touches()` coordinate into logical screen
@@ -239,8 +260,53 @@ pub fn hover_available() -> bool {
     frame_touches().is_empty()
 }
 
+/// Logical position where the current press began, captured on the first frame
+/// the app observes the press. Unlike a strict `Started` edge this also covers
+/// held synthetic swipes that only surface `Moved` (or a Down shared across a
+/// coalesced event batch).
+fn press_origin() -> Option<Vec2> {
+    PRESS_ORIGIN.with(|origin| {
+        if let Some(p) = origin.get() {
+            return Some(p);
+        }
+        // A Started touch (including a promoted first Moved) or a fresh mouse
+        // press is an explicit press edge, even if the release arrived in the
+        // same poll.
+        if let Some(p) = pointer_pressed_pos() {
+            origin.set(Some(p));
+            return Some(p);
+        }
+        if !pointer_down() {
+            return None;
+        }
+        let p = pointer_pos();
+        origin.set(Some(p));
+        Some(p)
+    })
+}
+
+/// Claim the current press at most once. `inside` is whether the press origin
+/// landed in this widget's rect.
+fn claim_press_once(inside: bool) -> bool {
+    if !inside {
+        return false;
+    }
+    PRESS_CLAIMED.with(|claimed| {
+        if claimed.get() {
+            false
+        } else {
+            claimed.set(true);
+            true
+        }
+    })
+}
+
+/// Press-based activation shared by every menu widget: the first widget whose
+/// rect contains the press origin fires immediately, and neither the release
+/// nor an overlapping neighbour can fire again for the same press.
 fn clicked_simple(rect: Rect) -> bool {
-    pointer_pressed_pos().is_some_and(|p| rect.contains(p))
+    let inside = press_origin().is_some_and(|p| rect.contains(p));
+    claim_press_once(inside)
 }
 
 // ---------------------------------------------------------------------------
@@ -484,6 +550,11 @@ pub fn slider(
 // ---------------------------------------------------------------------------
 // Toggle
 
+/// Visual side length of the checkbox box for a toggle label font size.
+pub fn toggle_box_size(font_size: u16) -> f32 {
+    (font_size as f32 * 1.25).max(16.0)
+}
+
 /// Draw a toggle row; returns `Some(new_state)` when clicked/tapped this frame.
 pub fn toggle(
     assets: &Assets,
@@ -493,7 +564,7 @@ pub fn toggle(
     value: bool,
     font_size: u16,
 ) -> Option<bool> {
-    let box_s = (font_size as f32 * 1.25).max(16.0);
+    let box_s = toggle_box_size(font_size);
     let rect = Rect::new(x, y, box_s, box_s);
     draw_rect_rec(rect, Color::new(0.0, 0.0, 0.0, 0.5));
     draw_rectangle_lines(rect.x, rect.y, rect.w, rect.h, 2.0, theme::PANEL_EDGE);
@@ -568,7 +639,7 @@ pub fn pause_button(assets: &Assets, cx: f32, cy: f32, size: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_new_touch_moves;
+    use super::{claim_press_once, normalize_new_touch_moves, reset_press_latch};
     use macroquad::input::{Touch, TouchPhase};
     use macroquad::math::vec2;
     use std::collections::HashSet;
@@ -598,5 +669,19 @@ mod tests {
         normalize_new_touch_moves(&mut snapshot, &active);
 
         assert_eq!(snapshot[0].phase, TouchPhase::Moved);
+    }
+
+    #[test]
+    fn press_activates_once_and_release_cannot_repeat() {
+        reset_press_latch();
+        assert!(!claim_press_once(false), "a press outside never activates");
+        assert!(claim_press_once(true), "the first inside frame activates");
+        assert!(
+            !claim_press_once(true),
+            "held frames and the release cannot fire twice"
+        );
+        reset_press_latch();
+        assert!(claim_press_once(true), "the next press activates again");
+        reset_press_latch();
     }
 }

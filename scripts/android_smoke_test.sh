@@ -187,6 +187,88 @@ tap_instant() {
   adb shell input tap "$1" "$2"
 }
 
+# ---------------------------------------------------------------------------
+# Self-describing UI probe. game/src/probe.rs atomically writes uiprobe.json
+# into the app's files dir after the first frame and on every screen change:
+#   {"screen":"welcome","widgets":{"play":{"x":..,"y":..,"w":..,"h":..},...},
+#    "screen_w":..,"screen_h":..}
+# x/y are logical widget CENTERS; raw input pixels = logical * dpi/160.
+# No layout math lives in this script anymore.
+# ---------------------------------------------------------------------------
+PROBE_TOOL="$(dirname "$0")/probe_center.py"
+PROBE_TIMEOUT="${PROBE_TIMEOUT:-10}"
+
+# Echo the probe document (empty when absent/unreadable). persist.rs resolves
+# /data/data first, then the /data/user/0 spelling; try both like save.json.
+read_probe() {
+  local base path doc
+  for base in "/data/data" "/data/user/0"; do
+    path="$base/$PKG/files/uiprobe.json"
+    doc="$(adb shell "cat '$path' 2>/dev/null" 2>/dev/null | tr -d '\r\n' || true)"
+    if [ -n "$doc" ]; then
+      printf '%s' "$doc"
+      return 0
+    fi
+  done
+}
+
+# Poll up to $2 seconds for the probe to report screen $1; echo the document.
+wait_probe() {
+  local want="$1" timeout="${2:-$PROBE_TIMEOUT}" waited=0 doc
+  while :; do
+    doc="$(read_probe)"
+    if [ -n "$doc" ] && printf '%s' "$doc" | python3 "$PROBE_TOOL" --screen "$want" >/dev/null 2>&1; then
+      printf '%s' "$doc"
+      return 0
+    fi
+    if [ "$waited" -ge "$timeout" ]; then
+      return 1
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+
+# Print "<raw_x> <raw_y>" for one widget, or exit with the observed probe.
+# $1 probe document, $2 expected screen, $3 widget name
+require_widget_center() {
+  local doc="$1" screen="$2" widget="$3" center
+  if ! center="$(printf '%s' "$doc" | python3 "$PROBE_TOOL" "$screen" "$widget" "$DPI_UNITS")"; then
+    emit_err "uiprobe.json on screen '$screen' has no usable widget '$widget' on Android $REL (API $SDK). Observed probe: $doc"
+    exit 1
+  fi
+  printf '%s' "$center"
+}
+
+# Wait for $1, then print the center of widget $2 (raw pixels).
+probe_widget_center() {
+  local screen="$1" widget="$2" doc
+  if ! doc="$(wait_probe "$screen" "$PROBE_TIMEOUT")"; then
+    emit_err "uiprobe.json never reported screen '$screen' (expected before tapping '$widget') on Android $REL (API $SDK). Observed probe: $(read_probe)"
+    exit 1
+  fi
+  require_widget_center "$doc" "$screen" "$widget"
+}
+
+# Hold-tap a probed center, then wait for the expected probe screen. On a miss,
+# re-tap the SAME center once (logged) before giving up. Echoes the matching
+# probe document on success.
+tap_center_until_screen() {
+  local label="$1" x="$2" y="$3" want="$4" doc
+  tap_screen "$x" "$y"
+  if doc="$(wait_probe "$want" 2)"; then
+    printf '%s' "$doc"
+    return 0
+  fi
+  echo "No probe screen '$want' within 2s after tapping $label at ${x},${y}; re-tapping the same center once"
+  tap_screen "$x" "$y"
+  if doc="$(wait_probe "$want" "$PROBE_TIMEOUT")"; then
+    printf '%s' "$doc"
+    return 0
+  fi
+  return 1
+}
+
 # Count pixels inside the content band whose per-channel difference exceeds
 # the fuzz threshold. Both frames must share dimensions. Decoder/parse errors
 # are printed by the helper (stderr) and treated as 0; callers then fail
@@ -229,71 +311,48 @@ sleep 12
 # Retain the launch window before later chatty stages can recycle the buffer.
 snapshot_logcat
 
+# Root EARLY: uiprobe.json lives in the app-private files dir, just like
+# save.json. Emulator images are userdebug. If rooting is unavailable the
+# probe wait below fails with the observed document instead of guessing.
+adb root >/dev/null 2>&1 || true
+sleep 2
+
 PID1="$(check_pid "launch")"
 check_fatal_logcat "launch"
 
 # ---------------------------------------------------------------------------
-# Tap geometry, re-derived from game/src/app.rs button_row() + ui.rs ui_scale()
-# (this mirrors the code, so the test breaks loudly if the layout changes).
-# Logical screen = physical/density; fractions are preserved so we compute in
-# logical pixels and multiply by density for `input tap`.
+# Screen geometry. Logical widget coordinates now come from the app itself
+# (uiprobe.json); only the display density is needed to convert them to the
+# raw pixels `adb shell input` expects. The fire tap is a free point in the
+# sky, so it stays a fraction of the physical landscape size.
 # ---------------------------------------------------------------------------
 WH="$(adb shell wm size | awk -F': ' '/Override size:/{override=$2} /Physical size:/{physical=$2} END{print override ? override : physical}' | tr -d '\r')"
 DPI_UNITS="$(adb shell wm density | awk -F': ' '/density/{d=$2} END{print d}' | tr -d '\r')"
 [ -n "$DPI_UNITS" ] || DPI_UNITS="$(adb shell getprop ro.sf.lcd_density | tr -d '\r')"
+if [ -z "$DPI_UNITS" ]; then
+  emit_err "Could not determine the display density (wm density / ro.sf.lcd_density) on Android $REL (API $SDK)"
+  exit 1
+fi
 read -r LW LH < <(python3 -c "a,b=map(int,'$WH'.split('x')); print(max(a,b), min(a,b))")
 echo "Physical: ${WH} (landscape ${LW}x${LH}), density ${DPI_UNITS}dpi"
+FIRE_X=$((LW * 65 / 100))
+FIRE_Y=$((LH * 25 / 100))
 
-TAPS="$(python3 - "$LW" "$LH" "$DPI_UNITS" <<'PY'
-import sys
+# Some images leave the panel asleep / keyguard shown right after boot: the
+# first synthetic taps are then swallowed while the app is already running.
+# Harmless when the device is already awake and unlocked.
+adb shell input keyevent 224
+adb shell wm dismiss-keyguard 2>/dev/null || true
+adb shell input keyevent 82
+sleep 1
 
-lw, lh, dpi_units = (float(a) for a in sys.argv[1:4])
-# DisplayMetrics.density is dpi/160 (160 = mdpi baseline); the app's logical
-# screen is physical pixels divided by that scale (ui.rs touch_screen_pos).
-dpi = dpi_units / 160.0
-sw, sh = lw / dpi, lh / dpi
-u = max(0.55, min(2.0, min(sw / 800.0, sh / 480.0)))
-
-def tap_raw(lx, ly):
-    return str(int(round(lx * dpi))), str(int(round(ly * dpi)))
-
-# Welcome row (app.rs:4 buttons incl. PLAY..SETTINGS, cy = sh*0.50).
-s4 = min(62.0 * u, sw * 0.88 / 5.02)
-play_x, play_y = tap_raw(sw / 2.0 - 2.01 * s4, sh * 0.50)
-settings_x, settings_y = tap_raw(sw / 2.0 - 2.01 * s4 + 3 * 1.34 * s4, sh * 0.50)
-
-# Difficulty row (5 buttons, Easy = index 1, cy = sh*0.52).
-s5 = min(62.0 * u, sw * 0.88 / 6.36)
-easy_x, easy_y = tap_raw(sw / 2.0 - 1.34 * s5, sh * 0.52)
-
-# Settings panel (app.rs screen_settings): PARTICLES toggle sits at
-# row_x = rect.x + 34*su, y = rect.y + 232*su + 4*su; Back at bottom-right.
-pw = min(500.0 * u, sw * 0.84)
-ph = min(290.0 * u, sh * 0.84)
-su = min(ph / 290.0, pw / 500.0)
-rx, ry = sw / 2.0 - pw / 2.0, sh / 2.0 - ph / 2.0
-box_s = max(13.0 * su * 1.25, 16.0)
-toggle_x, toggle_y = tap_raw(rx + 34.0 * su + box_s * 0.4, ry + 236.0 * su + box_s * 0.4)
-btn_s = min(56.0 * u, sh * 0.16)
-back_x, back_y = tap_raw(sw - btn_s * 0.72, sh - btn_s * 0.72)
-
-# Fire into the sky (65% width, 25% height — raw fractions are preserved).
-fire_x, fire_y = tap_raw(sw * 0.65, sh * 0.25)
-
-for name, (x, y) in [
-    ("PLAY", (play_x, play_y)),
-    ("SETTINGS", (settings_x, settings_y)),
-    ("TOGGLE", (toggle_x, toggle_y)),
-    ("SETTINGS_BACK", (back_x, back_y)),
-    ("EASY", (easy_x, easy_y)),
-    ("FIRE", (fire_x, fire_y)),
-]:
-    print(f"{name}_X={x}")
-    print(f"{name}_Y={y}")
-PY
-)"
-eval "$TAPS"
-echo "Tap plan: $(echo "$TAPS" | tr '\n' ' ')"
+# The first frame after launch publishes the Welcome widget rects; wait for it
+# before capturing the reference frame or tapping anything.
+WELCOME_JSON="$(wait_probe welcome "$PROBE_TIMEOUT")" || {
+  emit_err "uiprobe.json never reported screen 'welcome' after launch on Android $REL (API $SDK). Observed probe: $(read_probe)"
+  exit 1
+}
+echo "Welcome probe: $WELCOME_JSON"
 
 # ---------------------------------------------------------------------------
 # Content band: derive the region of the capture the game actually paints
@@ -325,46 +384,71 @@ echo "Content band: ${BAND} (${BAND_AREA} px; transition threshold ${TRANSITION_
 # 1. Welcome -> SETTINGS (dim overlay appears) -> toggle PARTICLES -> Back
 #    The toggle writes save.json immediately (persist.rs SaveData::save).
 # ---------------------------------------------------------------------------
+SETTINGS_CENTER="$(require_widget_center "$WELCOME_JSON" welcome settings)"
+read -r SETTINGS_X SETTINGS_Y <<< "$SETTINGS_CENTER"
+echo "Probe tap SETTINGS at ${SETTINGS_X},${SETTINGS_Y} (raw px)"
 tap_screen "$SETTINGS_X" "$SETTINGS_Y"
+settings_json="$(wait_probe settings 4 || true)"
+if [ -z "$settings_json" ]; then
+  # Some API levels swallow a held synthetic swipe (the whole down+move+up can
+  # coalesce into one injected batch); fall back to a single instant tap at the
+  # SAME probe center.
+  echo "Held tap had no effect (probe still: $(read_probe)); retrying as instant tap"
+  tap_instant "$SETTINGS_X" "$SETTINGS_Y" || true
+  settings_json="$(wait_probe settings 4 || true)"
+fi
+if [ -z "$settings_json" ]; then
+  emit_err "Welcome->Settings tap failed on Android $REL (API $SDK): expected uiprobe screen 'settings', observed: $(read_probe)"
+  exit 1
+fi
+echo "Settings probe: $settings_json"
+
+TOGGLE_CENTER="$(require_widget_center "$settings_json" settings toggle)"
+BACK_CENTER="$(require_widget_center "$settings_json" settings back)"
+# The upgrade leg installs the previous published APK, which predates the
+# in-app probe. Cache this run's raw centers and reuse them there: the old
+# script likewise derived one set of coordinates and applied it to both APKs.
+LEGACY_SETTINGS_X="$SETTINGS_X"
+LEGACY_SETTINGS_Y="$SETTINGS_Y"
+LEGACY_TOGGLE_X="${TOGGLE_CENTER% *}"
+LEGACY_TOGGLE_Y="${TOGGLE_CENTER#* }"
+
 sleep 2
 capture_or_die test-results/f_settings.png
 settings_ae="$(band_ae test-results/f_welcome.png test-results/f_settings.png 2)"
 if [ "$settings_ae" -lt "$TRANSITION_MIN" ]; then
-  # Some API levels swallow a held synthetic swipe (the whole down+move+up can
-  # coalesce into one injected batch); fall back to a single instant tap.
-  echo "Held tap had no effect (AE=$settings_ae); retrying as instant tap"
-  tap_instant "$SETTINGS_X" "$SETTINGS_Y" || true
-  sleep 2
-  capture_or_die test-results/f_settings.png
-  settings_ae="$(band_ae test-results/f_welcome.png test-results/f_settings.png 2)"
-fi
-if [ "$settings_ae" -lt "$TRANSITION_MIN" ]; then
   emit_frame_diag test-results/f_welcome.png test-results/f_settings.png
-  emit_err "Welcome->Settings tap failed on Android $REL: only $settings_ae pixels changed in the ${BAND_W}x${BAND_H} content band (need >= $TRANSITION_MIN)."
+  emit_err "Welcome->Settings transition reached the probe but only $settings_ae pixels changed in the ${BAND_W}x${BAND_H} content band (need >= $TRANSITION_MIN)."
   exit 1
 fi
 echo "[Welcome->Settings] AE=$settings_ae (min $TRANSITION_MIN, fuzz 2%)"
 
+read -r TOGGLE_X TOGGLE_Y <<< "$TOGGLE_CENTER"
+echo "Probe tap PARTICLES at ${TOGGLE_X},${TOGGLE_Y} (raw px)"
 tap_screen "$TOGGLE_X" "$TOGGLE_Y"
 sleep 1
 capture_or_die test-results/f_toggled.png
-# The toggle's ground truth is the persisted save.json (asserted below); the
-# checkbox itself is only a few dozen pixels, so a pixel threshold here would
-# be noise-dominated. Log the delta for diagnostics only.
+# The toggle's ground truth is the persisted save.json; the checkbox itself is
+# only a few dozen pixels, so log the delta for diagnostics only.
 echo "[Particles toggle] AE=$(band_ae test-results/f_settings.png test-results/f_toggled.png 2) (diagnostic)"
+assert_particles false
 
-tap_screen "$SETTINGS_BACK_X" "$SETTINGS_BACK_Y"
-sleep 2
+read -r BACK_X BACK_Y <<< "$BACK_CENTER"
+echo "Probe tap BACK at ${BACK_X},${BACK_Y} (raw px)"
+if ! tap_center_until_screen BACK "$BACK_X" "$BACK_Y" welcome >/dev/null; then
+  emit_err "Settings->Welcome failed on Android $REL (API $SDK): expected uiprobe screen 'welcome', observed: $(read_probe)"
+  exit 1
+fi
+sleep 1
 capture_or_die test-results/f_back_welcome.png
 assert_changed "Settings->Welcome" "$TRANSITION_MIN" 2 test-results/f_toggled.png test-results/f_back_welcome.png
 
 # ---------------------------------------------------------------------------
 # 2. Persistence assert: the setting value must be written, then survive
 #    process death and a fresh Activity launch. The release APK is not
-#    debuggable, so use adb root (supported by the emulator images).
+#    debuggable; adb root was taken early (right after launch) so the
+#    app-private files dir is readable.
 # ---------------------------------------------------------------------------
-adb root >/dev/null 2>&1 || true
-sleep 2
 # `test` result via stdout: old adb shells do not propagate remote exit codes.
 saved="$(adb shell "test -f '/data/data/$PKG/files/save.json' && echo present" 2>/dev/null | tr -d '\r\n')"
 if [ "$saved" != "present" ]; then
@@ -387,15 +471,31 @@ check_fatal_logcat "restart after settings save"
 # ---------------------------------------------------------------------------
 # 3. Welcome -> PLAY (difficulty screen) -> EASY (match starts) -> FIRE
 # ---------------------------------------------------------------------------
-tap_screen "$PLAY_X" "$PLAY_Y"
-sleep 2
+# The restart above re-enters Welcome; the probe may still hold the previous
+# settings document until the first new frame, hence the poll.
+PLAY_CENTER="$(probe_widget_center welcome play)"
+read -r PLAY_X PLAY_Y <<< "$PLAY_CENTER"
+echo "Probe tap PLAY at ${PLAY_X},${PLAY_Y} (raw px)"
+if ! difficulty_json="$(tap_center_until_screen PLAY "$PLAY_X" "$PLAY_Y" difficulty)"; then
+  emit_err "Welcome->Difficulty failed on Android $REL (API $SDK): expected uiprobe screen 'difficulty', observed: $(read_probe)"
+  exit 1
+fi
+sleep 1
 capture_or_die /tmp/f_difficulty.png
 assert_changed "Welcome->Difficulty" "$TRANSITION_MIN" 2 test-results/f_back_welcome.png /tmp/f_difficulty.png
 
-tap_screen "$EASY_X" "$EASY_Y"
-sleep 4
+EASY_CENTER="$(require_widget_center "$difficulty_json" difficulty easy)"
+read -r EASY_X EASY_Y <<< "$EASY_CENTER"
+echo "Probe tap EASY at ${EASY_X},${EASY_Y} (raw px)"
+if ! tap_center_until_screen EASY "$EASY_X" "$EASY_Y" playing >/dev/null; then
+  emit_err "Difficulty->Playing failed on Android $REL (API $SDK): expected uiprobe screen 'playing', observed: $(read_probe)"
+  exit 1
+fi
+sleep 3
 capture_or_die /tmp/f_playing.png
 assert_changed "Difficulty->Playing" "$TRANSITION_MIN" 2 /tmp/f_difficulty.png /tmp/f_playing.png
+
+echo "Fire tap at ${FIRE_X},${FIRE_Y} (raw px, free sky coordinate)"
 
 tap_screen "$FIRE_X" "$FIRE_Y" 150
 sleep 0.2
@@ -421,7 +521,23 @@ fi
 
 adb shell am force-stop "$PKG"
 adb uninstall "$PKG" >/dev/null
-adb install "$PREVIOUS_APK"
+if ! PRIOR_OUT="$(adb install "$PREVIOUS_APK" 2>&1)"; then
+  case "$PRIOR_OUT" in
+    *INSTALL_PARSE_FAILED_MANIFEST_MALFORMED*|*INSTALL_FAILED_DEPRECATED_SDK_VERSION*|*INSTALL_FAILED_OLDER_SDK*)
+      # Older published APKs predate platform requirements (e.g. v1.0.0 has no
+      # android:exported and cannot install on Android 12+). That is a
+      # restriction of the old artifact, not a regression in this release.
+      echo "::notice::prior release $PREVIOUS_APK is not installable on Android $REL (platform restriction on the older artifact); upgrade-continuity check skipped"
+      echo "::notice::Android $REL (API $SDK) emulator smoke test PASSED: gameplay smoke, settings after process restart, zero fatal runtime lines; upgrade-continuity check skipped (prior APK not installable on this platform)."
+      exit 0
+      ;;
+    *)
+      emit_err "Installing prior release $PREVIOUS_APK failed on Android $REL (API $SDK): $PRIOR_OUT"
+      exit 1
+      ;;
+  esac
+fi
+echo "Installed prior release: $PRIOR_OUT"
 adb shell pm clear "$PKG" >/dev/null
 adb logcat -c
 START_OUT="$(adb shell am start -W -n "$PKG/.MainActivity" 2>&1 || true)"
@@ -429,9 +545,13 @@ echo "$START_OUT"
 sleep 12
 check_pid "previous release first launch" >/dev/null
 check_fatal_logcat "previous release first launch"
-tap_screen "$SETTINGS_X" "$SETTINGS_Y"
+# The previous published APK predates the in-app probe, so reuse the raw
+# centers cached from this run's settings screen. The layouts are expected to
+# match across the release being upgraded, exactly as the old hardcoded
+# geometry assumed.
+tap_screen "$LEGACY_SETTINGS_X" "$LEGACY_SETTINGS_Y"
 sleep 2
-tap_screen "$TOGGLE_X" "$TOGGLE_Y"
+tap_screen "$LEGACY_TOGGLE_X" "$LEGACY_TOGGLE_Y"
 sleep 1
 adb root >/dev/null 2>&1 || true
 sleep 2

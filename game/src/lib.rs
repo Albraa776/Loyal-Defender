@@ -11,7 +11,9 @@
 //! - [`audio`] — `Event` → SFX mapping, music slots, polyphony guard.
 //! - [`fx`] — particles, shake, flashes, banners, decals, parallax clouds.
 //! - [`input`] — touch/mouse/keyboard gestures distilled into core `Input`s.
+//! - [`layout`] — pure screen-layout geometry shared by drawing and probes.
 //! - [`persist`] — settings + local highscores (JSON).
+//! - [`probe`] — `uiprobe.json` widget rects for CI smoke automation.
 //! - [`render`] — world rendering incl. the diggable terrain texture.
 //! - [`theme`] — shared palette.
 //! - [`ui`] — screens and widgets (joystix everywhere).
@@ -21,7 +23,9 @@ pub mod assets;
 pub mod audio;
 pub mod fx;
 pub mod input;
+pub mod layout;
 pub mod persist;
+pub mod probe;
 pub mod render;
 pub mod theme;
 pub mod ui;

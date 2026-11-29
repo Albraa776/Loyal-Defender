@@ -12,7 +12,9 @@ use crate::assets::Assets;
 use crate::audio::{Audio, MusicSlot};
 use crate::fx::{BannerStyle, Fx};
 use crate::input::InputManager;
+use crate::layout;
 use crate::persist::{SaveData, VolumeChannel};
+use crate::probe;
 use crate::render::{draw_world, world_view, Snapshot, TerrainRenderer};
 use crate::theme;
 use crate::ui;
@@ -42,6 +44,21 @@ enum Screen {
     Highscores,
     Playing,
     GameOver,
+}
+
+impl Screen {
+    /// Stable identifier published in `uiprobe.json`.
+    fn probe_name(self) -> &'static str {
+        match self {
+            Screen::Welcome => "welcome",
+            Screen::Difficulty => "difficulty",
+            Screen::Settings => "settings",
+            Screen::Help(_) => "help",
+            Screen::Highscores => "highscores",
+            Screen::Playing => "playing",
+            Screen::GameOver => "game_over",
+        }
+    }
 }
 
 /// Deferred world transitions (terrain rebuild is async).
@@ -83,6 +100,8 @@ pub struct App {
     /// second press within the window exits (the on-screen Exit button is
     /// desktop-only). A single stray Back never kills the app.
     back_quit_armed: Option<std::time::Instant>,
+    /// Self-describing UI probe consumed by the CI emulator smoke test.
+    probe: probe::Probe,
 }
 
 fn now_seed() -> i64 {
@@ -138,6 +157,7 @@ impl App {
             hover_slot: None,
             slider_drag: None,
             back_quit_armed: None,
+            probe: probe::Probe::default(),
             assets,
             save,
             state,
@@ -153,14 +173,7 @@ impl App {
     }
 
     fn pause_button_layout() -> (f32, f32, f32) {
-        let u = ui::ui_scale();
-        let size = (38.0 * u).max(30.0);
-        let margin = (10.0 * u).max(8.0);
-        (
-            screen_width() - size / 2.0 - margin,
-            screen_height() - size / 2.0 - margin,
-            size,
-        )
+        layout::pause_button_layout(screen_width(), screen_height())
     }
 
     // ------------------------------------------------------------------
@@ -411,6 +424,53 @@ impl App {
 
         self.fx.update(dt);
         self.render(dt);
+
+        // Publish the self-describing UI probe after drawing, so any screen
+        // change caused by this frame's clicks is already reflected.
+        self.update_probe();
+    }
+
+    /// Build and publish `uiprobe.json` for the current screen. The writer
+    /// only touches disk when the screen or logical viewport changed.
+    fn update_probe(&mut self) {
+        let sw = screen_width();
+        let sh = screen_height();
+        let widgets = match self.screen {
+            Screen::Welcome => {
+                let buttons = layout::welcome_layout(sw, sh, !cfg!(target_os = "android"));
+                vec![
+                    (
+                        "play",
+                        probe::WidgetRect::from_button(&buttons[layout::WELCOME_PLAY].button),
+                    ),
+                    (
+                        "settings",
+                        probe::WidgetRect::from_button(&buttons[layout::WELCOME_SETTINGS].button),
+                    ),
+                ]
+            }
+            Screen::Difficulty => {
+                let buttons = layout::difficulty_layout(sw, sh);
+                vec![(
+                    "easy",
+                    probe::WidgetRect::from_button(&buttons[layout::DIFFICULTY_EASY].button),
+                )]
+            }
+            Screen::Settings => {
+                let l = layout::settings_layout(sw, sh);
+                vec![
+                    ("toggle", probe::WidgetRect::from_rect(l.toggle)),
+                    ("back", probe::WidgetRect::from_button(&l.back)),
+                ]
+            }
+            Screen::Playing => {
+                let (cx, cy, size) = Self::pause_button_layout();
+                vec![("pause", probe::WidgetRect::new(cx, cy, size, size))]
+            }
+            Screen::Help(_) | Screen::Highscores | Screen::GameOver => Vec::new(),
+        };
+        self.probe
+            .update(self.screen.probe_name(), sw, sh, &widgets);
     }
 
     fn live_gun_center(&self) -> Option<Vec2> {
@@ -720,24 +780,6 @@ impl App {
     // ------------------------------------------------------------------
     // Screens
 
-    /// Centered horizontal row of square bitmap buttons (62×62 art) with labels
-    /// underneath, cleanly clear of both the title header and the terrain floor.
-    fn button_row(&self, items: &[(&'static str, &'static str)], cy: f32) -> Vec<ui::Button> {
-        let u = ui::ui_scale();
-        let n = items.len() as f32;
-        let max_size = (screen_width() * 0.88) / (n + (n - 1.0) * 0.34);
-        let size = (62.0 * u).min(max_size);
-        let gap = size * 0.34;
-        let total = n * size + (n - 1.0) * gap;
-        let mut cx = screen_width() / 2.0 - total / 2.0 + size / 2.0;
-        let mut out = Vec::with_capacity(items.len());
-        for (tex, _) in items {
-            out.push(ui::Button::new(tex, cx, cy, size));
-            cx += size + gap;
-        }
-        out
-    }
-
     fn screen_welcome(&mut self) {
         let u = ui::ui_scale();
         let sw = screen_width();
@@ -810,24 +852,17 @@ impl App {
             WHITE,
         );
 
-        // Menu buttons in a horizontal row clear of header & terrain.
-        let mut items: Vec<(&'static str, &'static str)> = vec![
-            ("button_play.png", "PLAY"),
-            ("button_highscores.png", "SCORES"),
-            ("button_controls.png", "CONTROLS"),
-            ("button_settings.png", "SETTINGS"),
-        ];
-        if !cfg!(target_os = "android") {
-            items.push(("button_exit.png", "EXIT"));
-        }
-        let buttons = self.button_row(&items, sh * 0.50);
+        // Menu buttons in a horizontal row clear of header & terrain. Geometry
+        // comes from layout.rs, shared with probe.rs.
+        let buttons = layout::welcome_layout(sw, sh, !cfg!(target_os = "android"));
         let label_sz = (10.0 * u).max(8.0) as u16;
-        for (i, b) in buttons.iter().enumerate() {
+        for (i, item) in buttons.iter().enumerate() {
+            let b = &item.button;
             self.hover(i + 1, b.hovered());
             let clicked = b.draw(&self.assets);
             ui::draw_text_outlined_centered(
                 &self.assets,
-                items[i].1,
+                item.label,
                 b.cx,
                 b.cy + b.size / 2.0 + 16.0 * u,
                 label_sz,
@@ -869,13 +904,6 @@ impl App {
         let u = ui::ui_scale();
         let sw = screen_width();
         let sh = screen_height();
-        let items: [(&'static str, &'static str); 5] = [
-            ("button_bottomless.png", "CLASSIC"),
-            ("button_easy.png", "EASY"),
-            ("button_hard.png", "HARD"),
-            ("button_terrain.png", "TERRAIN"),
-            ("button_prev.png", "BACK"),
-        ];
         ui::draw_text_outlined_centered(
             &self.assets,
             "SELECT DIFFICULTY",
@@ -892,14 +920,15 @@ impl App {
             (10.0 * u).max(8.0) as u16,
             theme::STEEL,
         );
-        let buttons = self.button_row(&items, sh * 0.52);
+        let buttons = layout::difficulty_layout(sw, sh);
         let label_sz = (10.0 * u).max(8.0) as u16;
-        for (i, b) in buttons.iter().enumerate() {
+        for (i, item) in buttons.iter().enumerate() {
+            let b = &item.button;
             self.hover(10 + i, b.hovered());
             let clicked = b.draw(&self.assets);
             ui::draw_text_outlined_centered(
                 &self.assets,
-                items[i].1,
+                item.label,
                 b.cx,
                 b.cy + b.size / 2.0 + 16.0 * u,
                 label_sz,
@@ -928,18 +957,11 @@ impl App {
 
     fn screen_settings(&mut self) {
         ui::draw_dim();
-        let u = ui::ui_scale();
         let sw = screen_width();
         let sh = screen_height();
-        let panel_w = (500.0 * u).min(sw * 0.84);
-        let panel_h = (290.0 * u).min(sh * 0.84);
-        let su = (panel_h / 290.0).min(panel_w / 500.0);
-        let rect = Rect::new(
-            sw / 2.0 - panel_w / 2.0,
-            sh / 2.0 - panel_h / 2.0,
-            panel_w,
-            panel_h,
-        );
+        let l = layout::settings_layout(sw, sh);
+        let rect = l.panel;
+        let su = l.su;
         ui::draw_panel(rect);
         ui::text_plain_centered(
             &self.assets,
@@ -950,9 +972,7 @@ impl App {
             theme::GOLD,
         );
 
-        let row_x = rect.x + 34.0 * su;
-        let slider_w = panel_w - 68.0 * su;
-        let mut y = rect.y + 52.0 * su;
+        let mut y = l.slider_y;
         let mut drag_value = None;
         for (i, (label, key)) in [
             ("MASTER VOLUME", VolumeChannel::Master),
@@ -970,11 +990,11 @@ impl App {
             let v = ui::slider(
                 &self.assets,
                 label,
-                row_x,
+                l.row_x,
                 y,
-                slider_w,
+                l.slider_w,
                 value,
-                (13.0 * su).max(9.0) as u16,
+                l.slider_font,
             );
             if v.is_some() {
                 self.hover(20 + i, true);
@@ -999,10 +1019,10 @@ impl App {
         if let Some(new_particles) = ui::toggle(
             &self.assets,
             "PARTICLES",
-            row_x,
-            y + 4.0 * su,
+            l.toggle.x,
+            l.toggle.y,
             self.save.settings.particles,
-            (13.0 * su).max(9.0) as u16,
+            l.toggle_font,
         ) {
             self.save.settings.particles = new_particles;
             self.fx.enabled = new_particles;
@@ -1011,13 +1031,7 @@ impl App {
         }
 
         // Back button.
-        let btn_s = (56.0 * u).min(sh * 0.16);
-        let back = ui::Button::new(
-            "button_prev.png",
-            sw - btn_s * 0.72,
-            sh - btn_s * 0.72,
-            btn_s,
-        );
+        let back = l.back;
         self.hover(30, back.hovered());
         if back.draw(&self.assets) {
             self.sfx("mouseclick");
