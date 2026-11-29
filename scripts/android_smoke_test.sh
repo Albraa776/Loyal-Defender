@@ -121,6 +121,13 @@ screencap() {
   adb exec-out screencap -p > "$1" || true
 }
 
+# `adb input tap` can inject down and up in the same frame. Macroquad exposes
+# phase changes frame-by-frame, so hold each automated tap long enough for the
+# app to observe the pressed state before release.
+tap_screen() {
+  adb shell input swipe "$1" "$2" "$1" "$2" 160
+}
+
 # Assert two frames differ by at least $2 AE pixels (fuzz $3%); "$1" names the
 # transition. Menu transitions (dim overlays appear/disappear) change nearly
 # every pixel; the fire step asserts a small absolute count (rocket + flash).
@@ -221,17 +228,17 @@ TRANSITION_MIN=$((TOTAL_PX / 4)) # dim overlay appears/disappears: ~all pixels
 screencap test-results/f_welcome.png
 [ -s test-results/f_welcome.png ] || { emit_err "screencap produced no data"; exit 1; }
 
-adb shell input tap "$SETTINGS_X" "$SETTINGS_Y" || true
+tap_screen "$SETTINGS_X" "$SETTINGS_Y" || true
 sleep 2
 screencap test-results/f_settings.png
 assert_changed "Welcome->Settings" "$TRANSITION_MIN" 12 test-results/f_welcome.png test-results/f_settings.png
 
-adb shell input tap "$TOGGLE_X" "$TOGGLE_Y" || true
+tap_screen "$TOGGLE_X" "$TOGGLE_Y" || true
 sleep 1
 screencap test-results/f_toggled.png
 assert_changed "Particles toggle" 500 0 test-results/f_settings.png test-results/f_toggled.png
 
-adb shell input tap "$SETTINGS_BACK_X" "$SETTINGS_BACK_Y" || true
+tap_screen "$SETTINGS_BACK_X" "$SETTINGS_BACK_Y" || true
 sleep 2
 screencap test-results/f_back_welcome.png
 assert_changed "Settings->Welcome" "$TRANSITION_MIN" 12 test-results/f_toggled.png test-results/f_back_welcome.png
@@ -265,17 +272,17 @@ check_fatal_logcat "restart after settings save"
 # ---------------------------------------------------------------------------
 # 3. Welcome -> PLAY (difficulty screen) -> EASY (match starts) -> FIRE
 # ---------------------------------------------------------------------------
-adb shell input tap "$PLAY_X" "$PLAY_Y" || true
+tap_screen "$PLAY_X" "$PLAY_Y" || true
 sleep 2
 screencap /tmp/f_difficulty.png
 assert_changed "Welcome->Difficulty" "$TRANSITION_MIN" 12 /tmp/f_back_welcome.png /tmp/f_difficulty.png
 
-adb shell input tap "$EASY_X" "$EASY_Y" || true
+tap_screen "$EASY_X" "$EASY_Y" || true
 sleep 4
 screencap /tmp/f_playing.png
 assert_changed "Difficulty->Playing" "$TRANSITION_MIN" 12 /tmp/f_difficulty.png /tmp/f_playing.png
 
-adb shell input tap "$FIRE_X" "$FIRE_Y" || true
+tap_screen "$FIRE_X" "$FIRE_Y" || true
 sleep 2
 screencap /tmp/f_fired.png
 assert_changed "Fire rocket" 2000 8 /tmp/f_playing.png /tmp/f_fired.png
@@ -307,9 +314,9 @@ echo "$START_OUT"
 sleep 12
 check_pid "previous release first launch" >/dev/null
 check_fatal_logcat "previous release first launch"
-adb shell input tap "$SETTINGS_X" "$SETTINGS_Y"
+tap_screen "$SETTINGS_X" "$SETTINGS_Y"
 sleep 2
-adb shell input tap "$TOGGLE_X" "$TOGGLE_Y"
+tap_screen "$TOGGLE_X" "$TOGGLE_Y"
 sleep 1
 adb root >/dev/null 2>&1 || true
 sleep 2
