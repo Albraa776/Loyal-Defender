@@ -396,7 +396,11 @@ jobs:
         if: always()
         run: |
           mkdir -p test-results
-          adb logcat -d -v threadtime > "test-results/logcat-api${{ matrix.api-level }}.txt" || true
+          # Some legacy and 16 KB images produce a large boot buffer. Bound
+          # both the history and collection time so diagnostics never strand
+          # a matrix job after its test has already completed.
+          timeout 30s adb logcat -d -t 2000 -v threadtime > "test-results/logcat-api${{ matrix.api-level }}.txt" || true
+          echo "Captured $(wc -l < "test-results/logcat-api${{ matrix.api-level }}.txt") logcat lines."
 
       - name: Upload emulator diagnostics
         if: always()
