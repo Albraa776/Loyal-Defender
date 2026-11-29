@@ -143,15 +143,44 @@ check_pid() {
   echo "$pid"
 }
 
-assert_particles() {
-  local want="$1"
+# Echo the on-device save.json (empty when missing/unreadable). persist.rs
+# resolves /data/data first, then the /data/user/0 spelling; try both.
+# `|| true` keeps a missing file from tripping `set -o pipefail` before the
+# callers can report the observed save.
+read_save_json() {
+  adb shell "cat '/data/user/0/$PKG/files/save.json' 2>/dev/null || cat '/data/data/$PKG/files/save.json' 2>/dev/null" | tr -d '\r' || true
+}
+
+assert_save_present() {
   local save
-  save="$(adb shell "cat '/data/user/0/$PKG/files/save.json' 2>/dev/null || cat '/data/data/$PKG/files/save.json' 2>/dev/null" | tr -d '\r')"
+  save="$(read_save_json)"
+  if [ -z "$save" ]; then
+    emit_err "save.json is missing on Android $REL (API $SDK); the data file was not seeded or did not survive the upgrade"
+    exit 1
+  fi
+  echo "save.json present"
+}
+
+assert_particles() {
+  local want="$1" save
+  save="$(read_save_json)"
   if ! printf '%s' "$save" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["settings"]["particles"] is (sys.argv[1] == "true")' "$want"; then
     emit_err "Expected persisted particles=$want in save.json on Android $REL (API $SDK); observed: $save"
     exit 1
   fi
   echo "save.json particles=$want verified"
+}
+
+# persist.rs defaults SaveData.name to "", so matching a seeded name proves the
+# upgraded app actually READ the pre-existing file instead of using defaults.
+assert_save_name() {
+  local want="$1" save
+  save="$(read_save_json)"
+  if ! printf '%s' "$save" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("name") == sys.argv[1]' "$want"; then
+    emit_err "Expected pre-upgrade name=$want in save.json on Android $REL (API $SDK); observed: $save"
+    exit 1
+  fi
+  echo "save.json name=$want verified"
 }
 
 screencap() {
@@ -192,7 +221,10 @@ tap_instant() {
 # into the app's files dir after the first frame and on every screen change:
 #   {"screen":"welcome","widgets":{"play":{"x":..,"y":..,"w":..,"h":..},...},
 #    "screen_w":..,"screen_h":..}
-# x/y are logical widget CENTERS; raw input pixels = logical * dpi/160.
+# x/y are widget CENTERS in device pixels: the app runs macroquad with
+# high_dpi: true, so its screen space IS the device pixel space that
+# `adb shell input tap` consumes. Tap the center unchanged -- no density
+# scaling (run 46269187444: API 34 at density 320 tapped off-screen).
 # No layout math lives in this script anymore.
 # ---------------------------------------------------------------------------
 PROBE_TOOL="$(dirname "$0")/probe_center.py"
@@ -233,7 +265,7 @@ wait_probe() {
 # $1 probe document, $2 expected screen, $3 widget name
 require_widget_center() {
   local doc="$1" screen="$2" widget="$3" center
-  if ! center="$(printf '%s' "$doc" | python3 "$PROBE_TOOL" "$screen" "$widget" "$DPI_UNITS")"; then
+  if ! center="$(printf '%s' "$doc" | python3 "$PROBE_TOOL" "$screen" "$widget")"; then
     emit_err "uiprobe.json on screen '$screen' has no usable widget '$widget' on Android $REL (API $SDK). Observed probe: $doc"
     exit 1
   fi
@@ -321,20 +353,14 @@ PID1="$(check_pid "launch")"
 check_fatal_logcat "launch"
 
 # ---------------------------------------------------------------------------
-# Screen geometry. Logical widget coordinates now come from the app itself
-# (uiprobe.json); only the display density is needed to convert them to the
-# raw pixels `adb shell input` expects. The fire tap is a free point in the
-# sky, so it stays a fraction of the physical landscape size.
+# Screen geometry. Widget centers come from the app itself (uiprobe.json) in
+# device pixels (macroquad high_dpi: true), so they are used verbatim and no
+# display density is consulted. The fire tap is a free point in the sky, so it
+# stays a fraction of the physical landscape size.
 # ---------------------------------------------------------------------------
 WH="$(adb shell wm size | awk -F': ' '/Override size:/{override=$2} /Physical size:/{physical=$2} END{print override ? override : physical}' | tr -d '\r')"
-DPI_UNITS="$(adb shell wm density | awk -F': ' '/density/{d=$2} END{print d}' | tr -d '\r')"
-[ -n "$DPI_UNITS" ] || DPI_UNITS="$(adb shell getprop ro.sf.lcd_density | tr -d '\r')"
-if [ -z "$DPI_UNITS" ]; then
-  emit_err "Could not determine the display density (wm density / ro.sf.lcd_density) on Android $REL (API $SDK)"
-  exit 1
-fi
 read -r LW LH < <(python3 -c "a,b=map(int,'$WH'.split('x')); print(max(a,b), min(a,b))")
-echo "Physical: ${WH} (landscape ${LW}x${LH}), density ${DPI_UNITS}dpi"
+echo "Physical: ${WH} (landscape ${LW}x${LH}), density ${TEST_SCREEN_DENSITY:-unknown}dpi (informational only)"
 FIRE_X=$((LW * 65 / 100))
 FIRE_Y=$((LH * 25 / 100))
 
@@ -405,13 +431,6 @@ echo "Settings probe: $settings_json"
 
 TOGGLE_CENTER="$(require_widget_center "$settings_json" settings toggle)"
 BACK_CENTER="$(require_widget_center "$settings_json" settings back)"
-# The upgrade leg installs the previous published APK, which predates the
-# in-app probe. Cache this run's raw centers and reuse them there: the old
-# script likewise derived one set of coordinates and applied it to both APKs.
-LEGACY_SETTINGS_X="$SETTINGS_X"
-LEGACY_SETTINGS_Y="$SETTINGS_Y"
-LEGACY_TOGGLE_X="${TOGGLE_CENTER% *}"
-LEGACY_TOGGLE_Y="${TOGGLE_CENTER#* }"
 
 sleep 2
 capture_or_die test-results/f_settings.png
@@ -509,9 +528,14 @@ check_pid "after gameplay taps"
 check_fatal_logcat "the full run"
 
 # ---------------------------------------------------------------------------
-# 5. Upgrade check: create real save data in the latest published APK, install
-#    this release over it, and confirm the setting survives both installation
-#    and process restart. A package/certificate mismatch or downgrade is fatal.
+# 5. Upgrade continuity: install the latest published APK, seed its data dir
+#    with a REAL save.json (schema from game/src/persist.rs), install this
+#    release over it, then confirm the app READS that pre-existing save.
+#    The previous release is NEVER launched: v1.0.0 predates uiprobe (no tap
+#    centers exist for it) and is the known-broken build that crashes at
+#    startup, so driving its UI would only re-test the old bug.
+#    This validates package/signature identity across `install -r` plus save
+#    survival and read-through. A package/certificate mismatch is fatal.
 # ---------------------------------------------------------------------------
 PREVIOUS_APK="$(find artifacts/previous -maxdepth 1 -name 'Loyal-Defender-v*.apk' -print -quit)"
 if [ -z "$PREVIOUS_APK" ] || [ ! -f "$PREVIOUS_APK" ]; then
@@ -538,36 +562,82 @@ if ! PRIOR_OUT="$(adb install "$PREVIOUS_APK" 2>&1)"; then
   esac
 fi
 echo "Installed prior release: $PRIOR_OUT"
-adb shell pm clear "$PKG" >/dev/null
-adb logcat -c
-START_OUT="$(adb shell am start -W -n "$PKG/.MainActivity" 2>&1 || true)"
-echo "$START_OUT"
-sleep 12
-check_pid "previous release first launch" >/dev/null
-check_fatal_logcat "previous release first launch"
-# The previous published APK predates the in-app probe, so reuse the raw
-# centers cached from this run's settings screen. The layouts are expected to
-# match across the release being upgraded, exactly as the old hardcoded
-# geometry assumed.
-tap_screen "$LEGACY_SETTINGS_X" "$LEGACY_SETTINGS_Y"
-sleep 2
-tap_screen "$LEGACY_TOGGLE_X" "$LEGACY_TOGGLE_Y"
-sleep 1
-adb root >/dev/null 2>&1 || true
-sleep 2
-assert_particles false
 
+# Seed the upgrade baseline directly on disk instead of driving the old UI.
+# SaveData schema (game/src/persist.rs): settings{master:u32, music:u32,
+# sfx:u32, particles:bool}, name:String,
+# scores:[{name:String, score:i32, difficulty:String, timestamp_ms:i64}].
+# `name` is the read-through witness because persist.rs defaults it to "".
+DATA_DIR="/data/data/$PKG"
+FILES_DIR="$DATA_DIR/files"
+adb shell pm clear "$PKG" >/dev/null 2>&1 || true
+
+# Resolve the app UID BEFORE creating anything, so a missing files dir is never
+# left root-owned. Primary: `stat` on the package dir (install/pm clear create
+# it owned by the app). Old images may lack `stat`, so fall back to the package
+# manager's numeric userId, then to `ls` owner parsing. Each probe ends in
+# `|| true`: under `set -o pipefail` a missing remote command would otherwise
+# abort the script before the fallbacks run.
+OWNER="$(adb shell "stat -c '%u' '$DATA_DIR'" 2>/dev/null | tr -d '\r\n' || true)"
+case "$OWNER" in
+  ''|*[!0-9]*|0|root|system)
+    OWNER="$(adb shell "dumpsys package '$PKG'" 2>/dev/null | tr -d '\r' | sed -n 's/.*userId=\([0-9][0-9]*\).*/\1/p' | head -n 1 || true)"
+    ;;
+esac
+case "$OWNER" in
+  ''|*[!0-9]*)
+    OWNER="$(adb shell "ls -ldn '$DATA_DIR'" 2>/dev/null | tr -d '\r' | awk '{print $3}' || true)"
+    ;;
+esac
+case "$OWNER" in
+  ''|*[!0-9]*)
+    # Last resort: the `ls -ld` owner name; chown resolves it when passwd has
+    # the entry.
+    OWNER="$(adb shell "ls -ld '$DATA_DIR'" 2>/dev/null | tr -d '\r' | awk '{print $3}' || true)"
+    ;;
+esac
+if [ -z "$OWNER" ]; then
+  emit_err "Could not determine the app UID owning $DATA_DIR on Android $REL (API $SDK) to seed save.json"
+  exit 1
+fi
+
+adb shell mkdir -p "$FILES_DIR"
+adb shell "cat > '$FILES_DIR/save.json'" <<'EOF'
+{"settings":{"master":85,"music":79,"sfx":90,"particles":false},"name":"SmokeUpgrade","scores":[]}
+EOF
+# Files created through the root adb shell are root-owned; hand them back to
+# the package UID (and restore the SELinux app-data label when available) or
+# the app cannot read its own save.
+if ! CHOWN_OUT="$(adb shell "chown -R '$OWNER:$OWNER' '$DATA_DIR'" 2>&1)"; then
+  emit_err "Could not chown $DATA_DIR to $OWNER on Android $REL (API $SDK): $CHOWN_OUT"
+  exit 1
+fi
+adb shell "restorecon -R '$DATA_DIR' 2>/dev/null" || true
+adb shell "chmod 600 '$FILES_DIR/save.json'"
+assert_save_present
+assert_particles false
+assert_save_name "SmokeUpgrade"
+
+# Install THIS release over the previous one; success proves package identity
+# (same applicationId + signing certificate). No launch of the prior build.
 adb shell am force-stop "$PKG"
 if ! UPGRADE_OUT="$(adb install -r "$APK" 2>&1)"; then
   emit_err "Installing this APK over $PREVIOUS_APK failed on Android $REL (API $SDK): $UPGRADE_OUT"
   exit 1
 fi
 echo "Updated installed prior release: $UPGRADE_OUT"
+
+# Launch the CURRENT build and prove it consumed the seeded file rather than
+# falling back to defaults: the file must still exist and particles=false plus
+# name="SmokeUpgrade" must round-trip through SaveData::load.
+adb logcat -c
 START_OUT="$(adb shell am start -W -n "$PKG/.MainActivity" 2>&1 || true)"
 echo "$START_OUT"
 sleep 5
 check_pid "upgraded release launch" >/dev/null
+assert_save_present
 assert_particles false
+assert_save_name "SmokeUpgrade"
 check_fatal_logcat "upgraded release launch"
 
-echo "::notice::Android $REL (API $SDK) emulator smoke test PASSED: gameplay smoke, settings after process restart, release upgrade identity and save preservation, zero fatal runtime lines."
+echo "::notice::Android $REL (API $SDK) emulator smoke test PASSED: gameplay smoke, settings after process restart, release upgrade identity and save preservation (particles + player name read back), zero fatal runtime lines."

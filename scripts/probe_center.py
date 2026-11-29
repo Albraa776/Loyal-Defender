@@ -1,34 +1,54 @@
 #!/usr/bin/env python3
-"""Convert a Loyal Defender `uiprobe.json` widget center into raw device pixels.
+"""Print the raw tap coordinate of a Loyal Defender `uiprobe.json` widget.
 
-The game (game/src/probe.rs) writes the probe document into its app-private
-files dir on every screen change. Coordinates in it are LOGICAL screen pixels
-(macroquad `screen_width()`/`screen_height()`, physical pixels divided by the
-display density), with `x`/`y` at the widget center.
+game/src/probe.rs writes the probe document into the app's private files dir
+after the first frame and on every screen change. The widget `x`/`y` values are
+already DEVICE PIXELS: the game runs macroquad with `high_dpi: true`
+(game/src/app.rs), so `screen_width()`/`screen_height()` and therefore every
+widget center live in the same coordinate space that `adb shell input tap`
+consumes. The raw tap target is the probe center itself -- there is NO density
+conversion.
+
+Evidence: CI run 46269187444, API 34 leg (1280x720 panel with a density of
+320). The probe reported
+`{"screen":"welcome","widgets":{"settings":{"x":826.9,...,"w":93.0},...},
+"screen_w":1280.0,"screen_h":720.0}`, but the old code multiplied each
+coordinate by the display density (2.0x on the 320-density panel) and sent
+the tap to (1653.8, 720) -- outside the 1280-wide display -- so
+Welcome->Settings failed. The API 21/22/28/30/35/36 legs run at a density of
+160 (factor 1.0) and were unaffected, which hid the bug.
 
 Usage:
-  probe_center.py SCREEN WIDGET DPI_UNITS  < uiprobe.json   # print "x y"
-  probe_center.py --screen SCREEN          < uiprobe.json   # exit 0 if match
+  probe_center.py SCREEN WIDGET  < uiprobe.json   # print "x y" (device px)
+  probe_center.py --screen SCREEN < uiprobe.json  # exit 0 when it matches
 
-`DPI_UNITS` is the value from `adb shell wm density` (e.g. 160, 320, 213).
-The printed coordinates are `round(logical * dpi_units / 160)` and are ready
-for `adb shell input tap` / `input touchscreen swipe`.
-
-Standard library only; exits non-zero with a diagnostic on any mismatch or
-malformed document so the smoke script fails with the observed probe.
+The center is rounded half-up to whole device pixels, matching the game's
+f32::round of widget rectangles. Standard library only; exits 2 with a
+diagnostic on any screen/widget mismatch or malformed document, so the smoke
+script fails with the observed probe.
 """
 
 import json
 import sys
+
+USAGE = (
+    "usage: probe_center.py SCREEN WIDGET < uiprobe.json\n"
+    "       probe_center.py --screen SCREEN < uiprobe.json"
+)
+
+
+def fail(message):
+    print(message, file=sys.stderr)
+    sys.exit(2)
 
 
 def load_probe(stream):
     try:
         doc = json.load(stream)
     except ValueError as exc:
-        sys.exit(f"cannot parse uiprobe.json: {exc}")
+        fail(f"cannot parse uiprobe.json: {exc}")
     if not isinstance(doc, dict):
-        sys.exit("uiprobe.json is not a JSON object")
+        fail("uiprobe.json is not a JSON object")
     return doc
 
 
@@ -37,33 +57,30 @@ def main(argv):
         doc = load_probe(sys.stdin)
         want = argv[2]
         if doc.get("screen") != want:
-            sys.exit(f"probe screen {doc.get('screen')!r} != expected {want!r}")
+            fail(f"probe screen {doc.get('screen')!r} != expected {want!r}")
         return
 
-    if len(argv) != 4:
-        sys.exit("usage: probe_center.py SCREEN WIDGET DPI_UNITS < uiprobe.json")
+    if len(argv) != 3:
+        fail(USAGE)
 
-    want_screen, widget, dpi_units = argv[1], argv[2], float(argv[3])
+    want_screen, widget = argv[1], argv[2]
     doc = load_probe(sys.stdin)
     if doc.get("screen") != want_screen:
-        sys.exit(f"probe screen {doc.get('screen')!r} != expected {want_screen!r}")
+        fail(f"probe screen {doc.get('screen')!r} != expected {want_screen!r}")
 
     widgets = doc.get("widgets") or {}
     rect = widgets.get(widget) if isinstance(widgets, dict) else None
     if not isinstance(rect, dict):
         have = ", ".join(sorted(widgets)) if isinstance(widgets, dict) else "none"
-        sys.exit(
-            f"probe has no widget {widget!r} on screen {want_screen!r} (have: {have})"
-        )
+        fail(f"probe has no widget {widget!r} on screen {want_screen!r} (have: {have})")
 
     try:
-        scale = dpi_units / 160.0
-        # Logical coordinates are non-negative; +0.5 gives round-half-up,
-        # matching the game's f32::round instead of Python's banker's rounding.
-        x = int(float(rect["x"]) * scale + 0.5)
-        y = int(float(rect["y"]) * scale + 0.5)
+        # Already device pixels (high_dpi). Centers are non-negative, so +0.5
+        # gives round-half-up rather than Python's banker's rounding.
+        x = int(float(rect["x"]) + 0.5)
+        y = int(float(rect["y"]) + 0.5)
     except (KeyError, TypeError, ValueError) as exc:
-        sys.exit(f"probe widget {widget!r} is malformed: {exc}")
+        fail(f"probe widget {widget!r} is malformed: {exc}")
 
     print(f"{x} {y}")
 

@@ -342,6 +342,9 @@ jobs:
     name: Smoke-test APK on Android ${{ matrix.api-level }} (${{ matrix.arch }})
     needs: apk
     runs-on: ubuntu-latest
+    # A wedged emulator must never stall the release for hours (API 28 hung
+    # in run 46269187444). The emulator step gets a tighter inner bound.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -455,6 +458,7 @@ jobs:
 
       - name: Boot Android ${{ matrix.api-level }} emulator and run launch + gameplay smoke test
         uses: reactivecircus/android-emulator-runner@v2
+        timeout-minutes: 25
         # API 36's google_apis_ps16k image OOMs its own guest on hosted runners
         # (lowmemorykiller storm, no app crash); keep the run for signal but do
         # not let an environment OOM block publishing. API 35 covers the same
