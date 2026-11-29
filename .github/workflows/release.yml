@@ -396,11 +396,14 @@ jobs:
         if: always()
         run: |
           mkdir -p test-results
-          # Some legacy and 16 KB images produce a large boot buffer. Bound
-          # both the history and collection time so diagnostics never strand
-          # a matrix job after its test has already completed.
-          timeout 30s adb logcat -d -t 2000 -v threadtime > "test-results/logcat-api${{ matrix.api-level }}.txt" || true
-          echo "Captured $(wc -l < "test-results/logcat-api${{ matrix.api-level }}.txt") logcat lines."
+          # The emulator action tears the device down before the next workflow
+          # step; the smoke script captures logcat from its EXIT trap.
+          DIAGNOSTIC="test-results/logcat-api${{ matrix.api-level }}.txt"
+          if [ ! -f "$DIAGNOSTIC" ]; then
+            : > "$DIAGNOSTIC"
+            echo "::warning::Smoke script did not produce an emulator logcat file."
+          fi
+          echo "Captured $(wc -l < "$DIAGNOSTIC") logcat lines."
 
       - name: Upload emulator diagnostics
         if: always()
