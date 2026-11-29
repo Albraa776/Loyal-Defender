@@ -10,11 +10,16 @@ for Android 5.0+.
 
 ## Features
 
-- Classic vertical-scrolling shooter gameplay (see [docs/GAME_SPEC.md](docs/GAME_SPEC.md))
+- Classic anti-air defense gameplay (see [docs/GAME_SPEC.md](docs/GAME_SPEC.md))
+- Enhanced modern profile: faster smooth movement, unrestricted wave-scaled
+  rocket volleys, three-hit armour, five lives, auto-flak at paratroopers,
+  grounded-soldier targeting, cinematic dive crashes, short-lived smoke/debris,
+  and the Protection Aura / Helper Bot gifts (see
+  [docs/ENHANCEMENTS.md](docs/ENHANCEMENTS.md))
 - Pure-logic game core (`core/`) with parity tests, separate from the
   macroquad presentation layer (`game/`)
 - Landscape orientation, touch + keyboard controls
-- One **universal APK**: `arm64-v8a`, `armeabi-v7a`, `x86_64` in a single file
+- One **universal APK**: `arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86` in a single file
 - minSdk 21 (Android 5.0), targetSdk 35
 - Fully reproducible builds on GitHub Actions — no local Android toolchain needed
 - Sound effects shipped as OGG Vorbis (converted at build time from committed
@@ -27,15 +32,23 @@ for Android 5.0+.
 2. Download `Loyal-Defender-v<version>.apk`.
 3. On your Android device, allow *Install unknown apps* for your file manager
    or browser, then tap the APK to install.
-4. Works on Android 5.0+ (arm64 / armv7 devices, and x86_64 emulators).
+4. Works on Android 5.0+ (arm64 / armv7 devices, and x86/x86_64 emulators).
+
+> **Updating from v1.0.0?** That build packaged the native library under the
+> wrong name and crashes on launch (Android 9 logcat: `couldn't find
+> "libloyaldefender.so"`). Install v1.0.1 or newer over it; the version code is
+> higher, so it replaces the broken install normally. Details in
+> [docs/ENHANCEMENTS.md](docs/ENHANCEMENTS.md).
 
 ## Controls
 
-| Action            | Touch                       | Keyboard            |
-| ----------------- | --------------------------- | ------------------- |
-| Move ship         | drag anywhere on screen     | arrows / WASD       |
-| Shoot             | automatic while dragging    | Space (hold)        |
-| Pause / menu      | on-screen buttons           | Esc / P             |
+| Action            | Touch                                   | Keyboard            |
+| ----------------- | --------------------------------------- | ------------------- |
+| Fire rockets      | tap anywhere                            | click / Space       |
+| Walk              | hold away from the gun                  | arrows / A D        |
+| Jump              | swipe                                   | W / Up / Space      |
+| Dig tunnel        | hold on the gun, then drag              | S / Down (hold)     |
+| Pause             | on-screen button / Back key             | Esc / P             |
 
 (Exact in-game bindings are defined by the game code; the table above is the
 canonical intent. See [docs/GAME_SPEC.md](docs/GAME_SPEC.md).)

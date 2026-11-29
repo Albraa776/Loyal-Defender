@@ -653,10 +653,12 @@ pub fn draw_world(
     draw_fallout(state, assets, fx);
     draw_units(state, assets, prev, a, time, scale);
     draw_planes(state, assets, fx, prev, a, time, scale);
+    draw_helpers(state, assets, time, scale);
     draw_bombs(state, assets, prev, a, scale, time);
     draw_projectiles(state, assets, prev, a, scale);
     draw_effects(state, assets, fx, prev, a, scale, time);
     draw_gun(state, assets, prev, a, scale, time);
+    draw_aura(state, assets, time, scale);
     fx.draw_particles(assets);
     fx.draw_labels(assets, scale);
     draw_texts(state, assets, scale);
@@ -692,7 +694,96 @@ fn draw_crates(state: &GameState, assets: &Assets, prev: &Snapshot, a: f32, time
             0.0,
             WHITE,
         );
+        // Landed gift: show its name so the player knows what is inside.
+        if crate_.landed {
+            crate::ui::draw_text_outlined_centered(
+                assets,
+                theme::crate_label(&crate_.kind),
+                cx,
+                crate_.body.y - 8.0 * scale,
+                (11.0 * scale).max(8.0) as u16,
+                theme::crate_glint(&crate_.kind),
+            );
+        }
     }
+}
+
+/// Friendly helper bots: parachute, then a green-tinted gunner.
+fn draw_helpers(state: &GameState, assets: &Assets, time: f64, _scale: f32) {
+    let frame = ((time * 4.0) as usize) % 2;
+    for bot in state.helpers() {
+        if let Some(p) = &bot.parachute {
+            let w = p.body.w as f32;
+            let h = p.body.h as f32;
+            sprite(
+                assets,
+                "parachute.png",
+                p.body.x,
+                p.body.y,
+                w,
+                h,
+                false,
+                0.0,
+                Color::new(0.7, 1.0, 0.85, 0.95),
+            );
+        }
+        let w = bot.body.w as f32;
+        let h = bot.body.h as f32;
+        let tint = Color::new(0.62, 1.0, 0.78, 1.0);
+        sprite(
+            assets,
+            if frame == 0 {
+                "soldier11.png"
+            } else {
+                "soldier12.png"
+            },
+            bot.body.x,
+            bot.body.y,
+            w,
+            h,
+            false,
+            0.0,
+            tint,
+        );
+        glow(
+            assets,
+            bot.body.x + w / 2.0,
+            bot.body.y + h / 2.0,
+            w * 1.7,
+            Color::new(0.35, 1.0, 0.55, 0.18),
+        );
+    }
+}
+
+/// Protection-aura bubble around the gun while the 30 s gift is active.
+fn draw_aura(state: &GameState, assets: &Assets, time: f64, _scale: f32) {
+    let Some(gun) = state.gun() else {
+        return;
+    };
+    if gun.aura_ticks <= 0 || gun.dying || gun.drowning {
+        return;
+    }
+    let (gx, gy) = gun.body.center();
+    let pulse = 0.75 + 0.25 * ((time * 6.0).sin() as f32 * 0.5 + 0.5);
+    let r = gun.body.h as f32 * 1.1;
+    glow(
+        assets,
+        gx,
+        gy,
+        r * 2.2,
+        Color::new(0.35, 0.80, 1.0, 0.22 * pulse),
+    );
+    sprite(
+        assets,
+        "fx_shockwave.png",
+        gx - r,
+        gy - r,
+        r * 2.0,
+        r * 2.0,
+        false,
+        0.0,
+        Color::new(0.45, 0.85, 1.0, 0.35 * pulse),
+    );
 }
 
 fn draw_fallout(state: &GameState, assets: &Assets, fx: &mut Fx) {
@@ -810,9 +901,9 @@ fn draw_planes(
         let (cx, cy) = ipos(&prev.planes, i, body_pos(&plane.body), a);
         let w = plane.body.w as f32;
         let h = plane.body.h as f32;
-        // Visual crash tilt (core drives fall speed via crash_spin).
+        // Core already supplies the signed dive angle.
         let rot = if plane.crashing {
-            (plane.crash_spin * 2.4 * plane.dir).clamp(-2.4, 2.4)
+            plane.crash_spin
         } else {
             0.0
         };
@@ -877,22 +968,8 @@ fn draw_planes(
                 WHITE,
             );
         }
-        // Supply plane still carrying its crate: small crate outline.
-        if plane.kind == PlaneKind::Supply && plane.has_crate {
-            let cw = sizes::CRATE.0 as f32 * scale;
-            let ch = sizes::CRATE.1 as f32 * scale;
-            sprite(
-                assets,
-                "supplycrate.png",
-                cx - cw / 2.0,
-                cy + h / 2.0,
-                cw,
-                ch,
-                false,
-                0.0,
-                Color::new(1.0, 1.0, 1.0, 0.85),
-            );
-        }
+        // Supply planes no longer show the crate while flying: the gift stays
+        // hidden until the plane is destroyed.
     }
 }
 
@@ -957,19 +1034,29 @@ fn draw_projectiles(state: &GameState, assets: &Assets, prev: &Snapshot, a: f32,
             ProjectileKind::PlayerRocket { .. } | ProjectileKind::ChopperRocket => {
                 ("rocket.png", 0.0)
             }
+            ProjectileKind::PlayerBullet => ("bullet.png", 0.0),
             ProjectileKind::ChopperBullet => ("bullet.png", 0.0),
         };
         let rot = base_rot + p.vy.atan2(p.vx);
-        // Rocket sprite is 18x5 (horizontal); bullet 10x2.
-        let sw = if p.kind == ProjectileKind::ChopperBullet {
+        // Rocket sprite is 18x5 (horizontal); bullets are smaller.
+        let bullet_like = matches!(
+            p.kind,
+            ProjectileKind::ChopperBullet | ProjectileKind::PlayerBullet
+        );
+        let sw = if bullet_like {
             sizes::ROCKET.0 as f32 * scale * 0.6
         } else {
             sizes::ROCKET.0 as f32 * scale
         };
-        let sh = if p.kind == ProjectileKind::ChopperBullet {
+        let sh = if bullet_like {
             sizes::ROCKET.1 as f32 * scale * 0.6
         } else {
             sizes::ROCKET.1 as f32 * scale
+        };
+        let tint = if p.kind == ProjectileKind::PlayerBullet {
+            Color::new(1.0, 0.88, 0.45, 1.0)
+        } else {
+            WHITE
         };
         sprite(
             assets,
@@ -980,10 +1067,10 @@ fn draw_projectiles(state: &GameState, assets: &Assets, prev: &Snapshot, a: f32,
             sh,
             false,
             rot,
-            WHITE,
+            tint,
         );
         // Thin exhaust trail glow for rockets.
-        if p.kind != ProjectileKind::ChopperBullet {
+        if !bullet_like {
             glow(
                 assets,
                 cx - rot.cos() * sw * 0.6,

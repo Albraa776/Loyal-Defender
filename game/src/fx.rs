@@ -206,7 +206,68 @@ impl Fx {
             ExplosionKind::Rocket | ExplosionKind::Bomb => {
                 self.explosion_core(x, y, radius, 1.0);
             }
+            ExplosionKind::CrashImpact => {
+                // Ground wreck: fireball plus a low dust wave and dirt chunks
+                // thrown up by the impact (distinct from the midair fireball).
+                self.explosion_core(x, y, radius * 0.85, 1.2);
+                self.ground_debris(x, y, radius);
+            }
         }
+    }
+
+    /// Dirt/dust thrown up by a crashing aircraft hitting the terrain.
+    fn ground_debris(&mut self, x: f32, y: f32, radius: f32) {
+        let r = radius.max(8.0);
+        // Dust wall hugging the ground.
+        for _ in 0..14 {
+            let dir = if self.rng.f32() < 0.5 { -1.0 } else { 1.0 };
+            Self::push(
+                &mut self.particles,
+                Particle {
+                    x: x + self.rng.range(-r * 0.6, r * 0.6),
+                    y: y + self.rng.range(-r * 0.1, r * 0.35),
+                    vx: dir * self.rng.range(20.0, 90.0),
+                    vy: self.rng.range(-30.0, -6.0),
+                    gravity: -4.0,
+                    drag: 1.6,
+                    life: self.rng.range(0.9, 1.8),
+                    max_life: 1.8,
+                    size0: r * self.rng.range(0.5, 0.9),
+                    size1: r * self.rng.range(1.4, 2.2),
+                    rot: self.rng.f32() * std::f32::consts::TAU,
+                    spin: self.rng.range(-0.6, 0.6),
+                    col0: Color::new(0.42, 0.33, 0.22, 0.55),
+                    col1: Color::new(0.20, 0.16, 0.12, 0.0),
+                    kind: PKind::Smoke,
+                },
+            );
+        }
+        // Heavy dirt chunks on ballistic arcs.
+        for _ in 0..18 {
+            let a = self.rng.f32() * std::f32::consts::PI;
+            let speed = self.rng.range(90.0, 260.0);
+            Self::push(
+                &mut self.particles,
+                Particle {
+                    x: x + self.rng.range(-r * 0.4, r * 0.4),
+                    y: y + self.rng.range(-6.0, 6.0),
+                    vx: a.cos() * speed,
+                    vy: -a.sin() * speed * 0.9,
+                    gravity: 420.0,
+                    drag: 0.2,
+                    life: self.rng.range(0.5, 1.1),
+                    max_life: 1.1,
+                    size0: self.rng.range(4.0, 11.0),
+                    size1: self.rng.range(2.0, 5.0),
+                    rot: self.rng.f32() * std::f32::consts::TAU,
+                    spin: self.rng.range(-9.0, 9.0),
+                    col0: Color::new(0.45, 0.33, 0.20, 0.95),
+                    col1: Color::new(0.25, 0.18, 0.11, 0.0),
+                    kind: PKind::Spark,
+                },
+            );
+        }
+        self.shake(9.0);
     }
 
     /// Fireball + flash + ring + sparks + smoke (the full package).
@@ -301,7 +362,7 @@ impl Fx {
                 },
             );
         }
-        // Smoke plume.
+        // Smoke plume — short-lived and softly faded so nothing lingers.
         let smoke = ((r * 0.45).clamp(4.0, 12.0)) as usize;
         for _ in 0..smoke {
             Self::push(
@@ -313,15 +374,40 @@ impl Fx {
                     vy: self.rng.range(-70.0, -24.0),
                     gravity: -12.0,
                     drag: 1.1,
-                    life: self.rng.range(0.7, 1.5),
-                    max_life: 1.5,
+                    life: self.rng.range(0.6, 1.3),
+                    max_life: 1.3,
                     size0: r * self.rng.range(0.4, 0.8),
-                    size1: r * self.rng.range(1.3, 2.0),
+                    size1: r * self.rng.range(1.2, 1.8),
                     rot: self.rng.f32() * std::f32::consts::TAU,
                     spin: self.rng.range(-1.0, 1.0),
-                    col0: Color::new(0.30, 0.29, 0.27, 0.62),
+                    col0: Color::new(0.30, 0.29, 0.27, 0.58),
                     col1: Color::new(0.12, 0.12, 0.13, 0.0),
                     kind: PKind::Smoke,
+                },
+            );
+        }
+        // Scattered metal chunks (the "debris" look).
+        for _ in 0..((r * 0.5).clamp(5.0, 12.0)) as usize {
+            let a = self.rng.f32() * std::f32::consts::TAU;
+            let speed = self.rng.range(70.0, 220.0) * intensity.max(0.6);
+            Self::push(
+                &mut self.particles,
+                Particle {
+                    x,
+                    y,
+                    vx: a.cos() * speed,
+                    vy: a.sin() * speed - self.rng.range(10.0, 50.0),
+                    gravity: 360.0,
+                    drag: 0.5,
+                    life: self.rng.range(0.4, 0.9),
+                    max_life: 0.9,
+                    size0: self.rng.range(5.0, 11.0),
+                    size1: self.rng.range(2.0, 4.0),
+                    rot: self.rng.f32() * std::f32::consts::TAU,
+                    spin: self.rng.range(-10.0, 10.0),
+                    col0: Color::new(0.32, 0.31, 0.30, 0.95),
+                    col1: Color::new(0.12, 0.12, 0.13, 0.0),
+                    kind: PKind::Spark,
                 },
             );
         }
@@ -967,11 +1053,18 @@ impl Fx {
         for p in &self.particles {
             let t = 1.0 - (p.life / p.max_life).clamp(0.0, 1.0);
             let size = p.size0 + (p.size1 - p.size0) * t;
+            // Smoke fades on an eased curve so it thins out smoothly instead of
+            // hanging around as a translucent wall (hard ceiling: 2 s life).
+            let fade = if matches!(p.kind, PKind::Smoke) {
+                (1.0 - t).powf(1.7)
+            } else {
+                1.0
+            };
             let col = Color::new(
                 p.col0.r + (p.col1.r - p.col0.r) * t,
                 p.col0.g + (p.col1.g - p.col0.g) * t,
                 p.col0.b + (p.col1.b - p.col0.b) * t,
-                p.col0.a + (p.col1.a - p.col0.a) * t,
+                (p.col0.a + (p.col1.a - p.col0.a) * t) * fade,
             );
             if col.a <= 0.003 || size <= 0.2 {
                 continue;

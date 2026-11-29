@@ -276,6 +276,9 @@ jobs:
             echo "::error::Unexpected hyphenated libloyal-defender.so found in APK"
             exit 1
           fi
+          # Android 9 regression guard: exactly this soname may ship.
+          EXTRA_SO="$(find "$INSPECT/lib" -name '*.so' ! -name 'libloyaldefender.so')"
+          [ -z "$EXTRA_SO" ] || { echo "::error::Unexpected native library in APK: $EXTRA_SO"; exit 1; }
 
           # 3. Verify 16 KB ELF LOAD alignment on 64-bit ABIs (Android 15/16)
           for abi in arm64-v8a x86_64; do
@@ -290,7 +293,7 @@ jobs:
           # 4. Verify DEX 035 magic (API 21+) and matching library string
           DEX_MAGIC="$(python3 -c "d=open('$INSPECT/classes.dex','rb').read(8); print(d.decode('ascii','replace').replace('\n','\\\\n').replace('\x00','\\\\0'))")"
           [ "$DEX_MAGIC" = 'dex\n035\0' ] || { echo "::error::Unexpected classes.dex magic '$DEX_MAGIC' (want dex\\n035\\0)"; exit 1; }
-          python3 -c "d=open('$INSPECT/classes.dex','rb').read(); assert b'loyaldefender' in d, 'loyaldefender missing from classes.dex'"
+          python3 -c "d=open('$INSPECT/classes.dex','rb').read(); assert b'loyaldefender' in d, 'loyaldefender missing from classes.dex'; assert b'loadLibrary' in d, 'loadLibrary missing from classes.dex'"
 
           # 5. Verify assets: zero JPEGs, zero WAVs, all 32 OGGs, all 82 PNGs
           JPG_COUNT="$(find "$INSPECT/assets" -iname '*.jpg' -o -iname '*.jpeg' | wc -l)"

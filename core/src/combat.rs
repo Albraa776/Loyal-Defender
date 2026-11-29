@@ -7,10 +7,36 @@ pub use crate::waves::flak_cooldown_frames as flak_cooldown;
 
 /// Gun/ground-unit hit points (`bwt.i = 80`) and regen (`+1 hp/frame`).
 pub const HP: i32 = 80;
-/// Starting gun lives (`Game.B = cdy.K ? 1 : 3`, `cdy.K` false → 3).
-pub const START_LIVES: i32 = 3;
-/// Player rocket cooldown ms (`RocketLauncher.e()`: `c + 200 < now`) → 5 ticks.
+/// Starting gun lives. The original shipped 3; Loyal Defender starts with 5
+/// (explicit design request) so a run is fairer on phones.
+pub const START_LIVES: i32 = 5;
+/// Player hit points: it takes three enemy bullet hits to destroy the gun.
+/// (Legacy `ROCKET_COOLDOWN_TICKS` is kept for the rocket-launcher internals
+/// but no longer gates firing — every press fires.)
+pub const PLAYER_HIT_POINTS: i32 = 3;
+/// Protection-aura gift duration: 30 s at 25 Hz.
+pub const AURA_TICKS: i32 = 30 * 25;
+/// Helper-bot gift: reachable service time (60 s) and rocket interval (90 t).
+pub const HELPER_LIFETIME_TICKS: i32 = 60 * 25;
+pub const HELPER_FIRE_INTERVAL: i32 = 90;
+/// Helper bot walk speed (× scale per tick), a bit slower than the gun.
+pub const HELPER_SPEED: f32 = 1.8;
+/// Player-rocket cooldown ms (`RocketLauncher.e()`: `c + 200 < now`) → 5 ticks.
 pub const ROCKET_COOLDOWN_TICKS: i32 = 5;
+/// Unrestricted firing: every press launches one rocket immediately, then the
+/// rest of the wave-scaled volley follows two ticks apart.
+pub const VOLLEY_GAP_TICKS: i32 = 2;
+/// Safety cap for stacked volleys (rapid tapping).
+pub const VOLLEY_MAX_PENDING: i32 = 24;
+/// Auto-flak: the gun automatically fires tracer bullets at paratroopers —
+/// airborne or already landed. 10 ticks ≈ 400 ms per shot.
+pub const AUTO_FIRE_INTERVAL: i32 = 10;
+/// Auto-flak bullet speed (px/frame before scale).
+pub const AUTO_BULLET_SPEED: f32 = 14.0;
+/// Auto-flak bullet explosion radius.
+pub const AUTO_BULLET_RADIUS: f32 = 3.0;
+/// Auto-flak damage per bullet (units have 80 hp; three hits kill).
+pub const AUTO_BULLET_DAMAGE: i32 = 34;
 /// Dud bomb fuse → 75 ticks (3 s) at 25 Hz. Ground truth `bvm.e()`
 /// (d/bvm.java:97-109): the countdown value is `2 - elapsed_seconds` and the
 /// bomb explodes when it reaches **−1**, i.e. 3 s after the fuse starts
@@ -45,15 +71,26 @@ pub const DIG_RADIUS: f32 = 5.0;
 pub const DIG_PATH_STEP: f32 = 4.0;
 /// Surface-search depth for walking = house sprite height / 2 (`bwh.a`).
 pub const SURFACE_SEARCH_DEPTH: i32 = crate::terrain::HOUSE_H / 2;
-/// Walk speed multiplier (`bwm.O = ±1.2`, applied as `1.2 · v · d()`).
-pub const WALK_SPEED: f32 = 1.2;
+/// Walk speed multiplier. The original used ±1.2; the enhanced profile uses
+/// ±2.6 (≈2.2× faster) with smooth acceleration so the gun can dodge
+/// paratroopers instead of being caught flat-footed.
+pub const WALK_SPEED: f32 = 3.0;
+/// Walk acceleration / braking per tick (smooth start and stop).
+pub const WALK_ACCEL: f32 = 0.55;
+/// Horizontal air control while jumping (fraction of walk speed).
+pub const AIR_CONTROL: f32 = 0.55;
 /// Jump gravity (`bwm.O()`: +0.2 free fall, +0.1 blocked).
 pub const JUMP_GRAVITY_FREE: f32 = 0.2;
 pub const JUMP_GRAVITY_BLOCKED: f32 = 0.1;
 /// Max fall speed (`bwm.d()`: `N = min(2, N + 0.2)`).
 pub const MAX_FALL_SPEED: f32 = 2.0;
-/// Crash spin base (`bvk.c = 0.01`), growth `e = (rnd(3)+1)/10 + 1` → 1.1..1.3.
-pub const CRASH_SPIN: f32 = 0.01;
+/// Crashing planes dive instead of flipping: the nose tilts toward the ground
+/// up to this angle (radians ≈ 32°) while the descent accelerates smoothly.
+pub const CRASH_TILT_MAX: f32 = 0.56;
+pub const CRASH_TILT_STEP: f32 = 0.035;
+pub const CRASH_FALL_START: f32 = 0.45;
+pub const CRASH_FALL_ACCEL: f32 = 0.055;
+pub const CRASH_FALL_MAX: f32 = 3.4;
 /// Paradropper carrier split (`bwi.m()`: `rnd(4) == 0` → gas carrier).
 pub const GAS_CARRIER_DIVISOR: i32 = 4;
 /// Gas-carrier 1/80 blood-particle chance per frame (`bwb.h()`).
@@ -156,13 +193,27 @@ pub fn paragunner_action(rng: &mut GameRng) -> ParagunnerAction {
     }
 }
 
-/// Supply crate type roll — `bwu`: `e[bvh.a(e.length)]`, 4 equal kinds.
+/// Rockets launched per trigger press for `wave`:
+/// waves 1–5 → 1, 6–10 → 2, 11–15 → 3, then +1 every 10 waves
+/// (16–25 → 4, 26–35 → 5, …).
+pub fn volley_count(wave: i32) -> i32 {
+    if wave <= 0 {
+        return 1;
+    }
+    if wave <= 15 {
+        (wave + 4) / 5
+    } else {
+        3 + (wave - 15 + 9) / 10
+    }
+}
+
+/// Supply crate type roll — Loyal Defender gift set:
+/// 50 % Protection Aura, 50 % Helper Bot.
 pub fn roll_crate_kind(rng: &mut GameRng) -> crate::entities::CrateKind {
-    match rng.next_int_bounded(4) {
-        0 => crate::entities::CrateKind::Emp,
-        1 => crate::entities::CrateKind::ExtraRocket,
-        2 => crate::entities::CrateKind::ArmorPiercing,
-        _ => crate::entities::CrateKind::MultiJumpBoots,
+    if rng.next_int_bounded(2) == 0 {
+        crate::entities::CrateKind::ProtectionAura
+    } else {
+        crate::entities::CrateKind::HelperBot
     }
 }
 

@@ -29,24 +29,20 @@ pub const PANEL_EDGE: Color = Color::new(0.55, 0.52, 0.34, 0.9);
 /// Fullscreen white flash base color.
 pub const FLASH_WHITE: Color = Color::new(1.0, 0.98, 0.9, 1.0);
 
-/// Star glint color per supply crate kind (gold/green/blue family).
+/// Star glint color per supply crate kind.
 pub fn crate_glint(kind: &loyal_defender_core::CrateKind) -> Color {
     use loyal_defender_core::CrateKind::*;
     match kind {
-        Emp => Color::new(0.35, 0.75, 1.0, 1.0),             // blue
-        ExtraRocket => GOLD,                                 // gold
-        ArmorPiercing => Color::new(0.95, 0.42, 0.25, 1.0),  // hot copper
-        MultiJumpBoots => Color::new(0.45, 0.95, 0.35, 1.0), // green
+        ProtectionAura => Color::new(0.35, 0.78, 1.0, 1.0), // shield blue
+        HelperBot => Color::new(0.55, 0.95, 0.45, 1.0),     // helper green
     }
 }
 
-/// Human-readable label for a crate kind (spec §8.5 names).
+/// Human-readable label for a gift crate.
 pub fn crate_label(kind: &loyal_defender_core::CrateKind) -> &'static str {
     use loyal_defender_core::CrateKind::*;
     match kind {
-        Emp => "EMP Explosion",
-        ExtraRocket => "Extra Rocket",
-        ArmorPiercing => "Armor Piercing Rockets",
-        MultiJumpBoots => "Multi-Jump Boots",
+        ProtectionAura => "Protection Aura - 30s",
+        HelperBot => "Helper Bot",
     }
 }

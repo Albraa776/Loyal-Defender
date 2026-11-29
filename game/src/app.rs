@@ -530,7 +530,13 @@ impl App {
                 Event::WaveStart { .. } => {
                     self.sfx("nextwave");
                 }
-                Event::WaveComplete { .. } => {}
+                Event::WaveComplete { .. } => {
+                    // Level cleared: the gun's three hit points come back.
+                    if let Some(gun) = self.state.gun() {
+                        let (gx, gy) = gun.body.center();
+                        self.fx.glint(gx, gy, theme::OLIVE_BRIGHT);
+                    }
+                }
                 Event::BonusWarning => {
                     self.sfx("nuke_part1");
                 }
@@ -576,9 +582,10 @@ impl App {
                         self.fx
                             .explosion(*x, *y, 28.0 * self.state.scale, ExplosionKind::Rocket);
                     } else {
+                        // The core already emitted a CrashImpact explosion
+                        // (dust, dirt, crater) for this ground wreck; here we
+                        // only add the heavy landing sample and shake.
                         self.sfx("crashland");
-                        self.fx
-                            .explosion(*x, *y, 18.0 * self.state.scale, ExplosionKind::Bomb);
                         self.terrain.mark(*x, *y, 40.0 * self.state.scale);
                     }
                     self.fx.shake(5.0);
@@ -615,6 +622,40 @@ impl App {
                         .splash(*x, self.state.height as f32, self.state.scale);
                 }
                 Event::CrateDropped { .. } => {}
+                Event::CrateLanded { x, y, kind } => {
+                    // Gift name appears the moment the box hits the ground.
+                    self.fx.glint(*x, *y, theme::crate_glint(kind));
+                    self.fx
+                        .float_label(theme::crate_label(kind), *x, *y - 26.0 * self.state.scale);
+                }
+                Event::PlayerHit { x, y, remaining } => {
+                    self.sfx("ooh");
+                    self.fx.hit_flash(0.45);
+                    self.fx.shake(4.0);
+                    self.fx.float_label(
+                        format!("HIT  {}", remaining),
+                        *x,
+                        *y - 18.0 * self.state.scale,
+                    );
+                }
+                Event::HelperSpawned { x, y } => {
+                    self.sfx("parachute");
+                    self.fx
+                        .float_label("HELPER BOT", *x, *y - 14.0 * self.state.scale);
+                }
+                Event::AutoFlakFired { x, y } => {
+                    // Machine-gun chatter, not another rocket launch.
+                    self.sfx("gunfire");
+                    self.fx.muzzle(*x, *y, 0.0, self.state.scale * 0.45);
+                }
+                Event::HelperFired { x, y } => {
+                    self.sfx("rocketlaunch");
+                    self.fx.muzzle(*x, *y, 0.0, self.state.scale * 0.7);
+                }
+                Event::HelperExpired { x, y } => {
+                    self.sfx("ui_hover");
+                    self.fx.glint(*x, *y, Color::new(0.55, 0.95, 0.45, 1.0));
+                }
                 Event::CratePickup { x, y, kind } => {
                     self.sfx("supplycratepickup");
                     self.sfx("upgrade_fanfare");
@@ -708,7 +749,8 @@ impl App {
             | ExplosionKind::Napalm
             | ExplosionKind::Cluster
             | ExplosionKind::Fragment
-            | ExplosionKind::Grenade => self.terrain.mark(x, y, radius),
+            | ExplosionKind::Grenade
+            | ExplosionKind::CrashImpact => self.terrain.mark(x, y, radius),
             // Chopper rockets dig a 10·d crater; plain bullets don't dig.
             ExplosionKind::BulletGround => {
                 if radius >= 9.0 * self.state.scale {
@@ -1250,50 +1292,38 @@ impl App {
             theme::STEEL,
         );
 
-        // Upgrade indicators under the score.
-        let mut ix = 14.0 * u;
+        // Firepower + survivability indicators under the score.
+        let ix = 14.0 * u;
         let iy = 58.0 * u;
         if let Some(gun) = self.state.gun() {
-            let available = (gun.ammo - gun.rockets_in_air).max(0);
-            for _ in 0..available.min(3) {
-                sprite_screen(
+            let volley = loyal_defender_core::combat::volley_count(self.state.wave.wave);
+            ui::draw_text_outlined(
+                &self.assets,
+                &format!("ROCKETS x{}", volley),
+                ix,
+                iy,
+                (11.0 * u) as u16,
+                theme::GOLD_SOFT,
+            );
+            // Three hit points, pips like a health bar.
+            let pip_y = iy + 8.0 * u;
+            for i in 0..loyal_defender_core::combat::PLAYER_HIT_POINTS {
+                let col = if i < gun.hit_points {
+                    theme::OLIVE_BRIGHT
+                } else {
+                    theme::STEEL
+                };
+                draw_rectangle(ix + i as f32 * 14.0 * u, pip_y, 10.0 * u, 6.0 * u, col);
+            }
+            if gun.aura_ticks > 0 {
+                let secs = (gun.aura_ticks as f32 / 25.0).ceil() as i32;
+                ui::draw_text_outlined(
                     &self.assets,
-                    "rocket.png",
-                    ix,
+                    &format!("AURA {}s", secs),
+                    ix + 46.0 * u,
                     iy,
-                    18.0 * u,
-                    5.0 * u,
-                    false,
-                    0.0,
-                    WHITE,
-                );
-                ix += 22.0 * u;
-            }
-            if gun.piercing {
-                sprite_screen(
-                    &self.assets,
-                    "redstar.png",
-                    ix,
-                    iy - 6.0 * u,
-                    12.0 * u,
-                    12.0 * u,
-                    false,
-                    0.0,
-                    WHITE,
-                );
-                ix += 16.0 * u;
-            }
-            if gun.has_unlimited_jumps() {
-                sprite_screen(
-                    &self.assets,
-                    "greenstar.png",
-                    ix,
-                    iy - 6.0 * u,
-                    12.0 * u,
-                    12.0 * u,
-                    false,
-                    0.0,
-                    WHITE,
+                    (10.0 * u) as u16,
+                    Color::new(0.45, 0.85, 1.0, 1.0),
                 );
             }
         }
@@ -1652,6 +1682,8 @@ fn explosion_sample(kind: ExplosionKind, radius: f32, scale: f32) -> &'static st
         ExplosionKind::Fragment => "clusterfragmentexplode",
         ExplosionKind::Grenade => "clusterfragmentexplode",
         ExplosionKind::BulletGround => "bullethitsground",
+        // Heavy ground impact: the crater boom under the crash sample.
+        ExplosionKind::CrashImpact => "bombexplosion",
     }
 }
 

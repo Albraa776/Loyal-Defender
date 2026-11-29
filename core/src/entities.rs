@@ -136,11 +136,15 @@ pub struct Plane {
     /// Crashing (`bvk.a` / `bvk.c()`).
     pub crashing: bool,
     pub on_fire: bool,
-    /// Crash spin `c` (grows by `e` per frame, capped 1.5).
+    /// Current dive angle (radians, positive = nose down toward `dir`);
+    /// replaces the original's unbounded crash spin.
     pub crash_spin: f32,
+    /// Unused legacy growth factor (kept so the crash roll stays unchanged).
     pub crash_grow: f32,
-    /// Crash horizontal drift `d` (±0.01, grows).
+    /// Crash horizontal drift `d` (±0.01).
     pub crash_drift: f32,
+    /// Current descent speed (`px/frame` before scale); accelerates smoothly.
+    pub crash_fall: f32,
     /// Flak deflect cooldown `h`.
     pub flak_cooldown: i32,
     // Chopper hover state (`bvz`).
@@ -234,17 +238,13 @@ pub struct Parachute {
     pub drift: f32,
 }
 
-/// Supply crate kinds (`bwu` + `bwv/bww/bwx/bwy`).
+/// Supply crate gifts (Loyal Defender's enhanced set).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrateKind {
-    /// `bwv` — every aircraft on screen explodes.
-    Emp,
-    /// `bww` — rocket ammo +1 (max 2 while armored).
-    ExtraRocket,
-    /// `bwx` — piercing rockets; acts as Extra Rocket when already armored.
-    ArmorPiercing,
-    /// `bwy` — unlimited jumps.
-    MultiJumpBoots,
+    /// 30 seconds of invulnerability with a visible energy bubble.
+    ProtectionAura,
+    /// A friendly paratrooper bot that lands and fires rockets at aircraft.
+    HelperBot,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -253,6 +253,25 @@ pub struct Crate {
     pub kind: CrateKind,
     /// Falling speed multiplier (`bwu` = ratio·25).
     pub speed: f32,
+    /// Rested on the terrain; its name label is shown and pickup is possible.
+    pub landed: bool,
+    /// Label already announced (so it is emitted once).
+    pub label_shown: bool,
+}
+
+/// Friendly helper bot delivered by the Helper Bot gift. It parachutes down,
+/// lands, then follows the gun and fires rockets at the nearest aircraft.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HelperBot {
+    pub body: Body,
+    pub parachute: Option<Parachute>,
+    pub landed: bool,
+    /// Ticks until the next rocket.
+    pub fire_timer: i32,
+    /// Remaining service ticks (the bot leaves when it reaches 0).
+    pub life_ticks: i32,
+    /// Removal marker.
+    pub removed: bool,
 }
 
 /// Ground effects.
@@ -334,6 +353,9 @@ impl Effect {
 pub enum ProjectileKind {
     /// Player rocket — chain-detonates dud bombs, armor-piercing variant.
     PlayerRocket { piercing: bool },
+    /// Player auto-flak tracer: targets paratroopers on the way down and after
+    /// they land, three hits kill.
+    PlayerBullet,
     /// `bwr` rocket chopper bullet: radius 10·d(), kills any ground unit.
     ChopperRocket,
     /// `bvo` bullet chopper / paragun rocket: radius 2·d(), spares shooter.
@@ -408,9 +430,23 @@ pub struct Gun {
     pub airborne: bool,
     /// Walk velocity ±1.2 (`bwm.O`).
     pub walk_vel: f32,
+    /// Smoothed walk speed actually applied (accelerates toward `walk_vel`).
+    pub walk_speed: f32,
     /// Timed walk steps (`bwm.P/Q`, 15 frames).
     pub walk_steps: i32,
     pub walking_timed: bool,
+    /// Remaining bullet hits before the gun is destroyed (3).
+    pub hit_points: i32,
+    /// Post-hit grace ticks so one volley cannot drain every hit point at once.
+    pub hurt_cooldown: i32,
+    /// Protection-aura ticks remaining (30 s gift); 0 = no aura.
+    pub aura_ticks: i32,
+    /// Rockets still queued from the current volley.
+    pub volley_pending: i32,
+    /// Ticks until the next queued volley rocket.
+    pub volley_timer: i32,
+    /// Ticks until the next auto-flak tracer.
+    pub auto_fire_timer: i32,
     /// Rocket launcher state.
     pub ammo: i32,
     pub rockets_in_air: i32,

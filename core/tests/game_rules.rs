@@ -3,11 +3,13 @@
 
 use loyal_defender_core::combat::{self, UpgradeLoss};
 use loyal_defender_core::difficulty::{self, Difficulty};
-use loyal_defender_core::entities::{BombKind, CrateKind, UnitKind};
+use loyal_defender_core::entities::{
+    Body, BombKind, Contour, Crate, CrateKind, Projectile, ProjectileKind, UnitKind,
+};
 use loyal_defender_core::physics;
 use loyal_defender_core::rng::GameRng;
 use loyal_defender_core::scoring;
-use loyal_defender_core::state::{Event, GameState, Input, State, TXT_PILOT};
+use loyal_defender_core::state::{Event, ExplosionKind, GameState, Input, State, TXT_PILOT};
 use loyal_defender_core::terrain::{DigOp, Terrain};
 use loyal_defender_core::waves::{self, PlaneKind, WavePlanner};
 
@@ -136,16 +138,33 @@ fn section5_bottomless_fills_below_screen() {
 // §6 Player gun
 
 #[test]
-fn section6_gun_spawns_center_sky_three_lives() {
+fn section6_gun_spawns_with_five_lives_and_three_hit_points() {
     let st = started(101);
     let gun = st.gun.as_ref().unwrap();
     let (gx, _) = gun.body.center();
     assert!((gx - 240.0).abs() < 1.0, "gun spawns at width/2");
     assert_eq!(gun.body.y, 0.0, "gun falls from the sky (y = 0)");
-    assert_eq!(st.lives, combat::START_LIVES - 1, "spawn consumes a life");
+    assert_eq!(st.lives, combat::START_LIVES, "five lives at the start");
+    assert_eq!(combat::START_LIVES, 5);
     assert_eq!(gun.hp, combat::HP, "hp 80");
+    assert_eq!(gun.hit_points, 3, "three bullet hits before death");
     assert_eq!(gun.max_jumps, 2, "max 2 jumps per airborne sequence");
-    assert_eq!(gun.ammo, 1, "1 rocket in the air allowed");
+    assert_eq!(gun.aura_ticks, 0, "no aura at spawn");
+}
+
+#[test]
+fn section6_volley_count_progression() {
+    assert_eq!(combat::volley_count(0), 1);
+    assert_eq!(combat::volley_count(1), 1);
+    assert_eq!(combat::volley_count(5), 1);
+    assert_eq!(combat::volley_count(6), 2);
+    assert_eq!(combat::volley_count(10), 2);
+    assert_eq!(combat::volley_count(11), 3);
+    assert_eq!(combat::volley_count(15), 3);
+    assert_eq!(combat::volley_count(16), 4, "+1 every 10 waves");
+    assert_eq!(combat::volley_count(25), 4);
+    assert_eq!(combat::volley_count(26), 5);
+    assert_eq!(combat::volley_count(36), 6);
 }
 
 #[test]
@@ -191,9 +210,7 @@ fn section6_jump_arc_applies_twice_then_blocks() {
 }
 
 #[test]
-fn section6_rocket_cooldown_and_ammo_return() {
-    // RocketLauncher.e(): 200 ms → 5 ticks; rockets return on explosion.
-    assert_eq!(combat::ROCKET_COOLDOWN_TICKS, 5);
+fn section6_fire_every_press_without_waiting_for_the_previous_rocket() {
     let mut st = started(104);
     let mut evs = Vec::new();
     st.planes.clear();
@@ -208,30 +225,44 @@ fn section6_rocket_cooldown_and_ammo_return() {
         }],
         &mut evs,
     );
-    assert_eq!(st.gun.as_ref().unwrap().rockets_in_air, 1);
     assert_eq!(st.projectiles.len(), 1);
-    // The tick that fires also burns one cooldown tick (input first, then the
-    // per-frame decrement — net behavior matches the original's 200 ms check).
-    assert_eq!(st.gun.as_ref().unwrap().rocket_cooldown, 4);
-    // Cooldown blocks an immediate second shot.
-    st.tick(&[Input::TapFire { x: gx, y: gy }], &mut evs);
-    assert_eq!(st.gun.as_ref().unwrap().rockets_in_air, 1);
-    // The first rocket flies for ~90 ticks before exploding off-screen;
-    // rockets_in_air returns to 0, then the second shot is allowed.
-    for _ in 0..90 {
-        st.tick(&[], &mut evs);
-    }
+    // No cooldown and no "rocket still in the air" lock: the very next press
+    // fires again even though the first rocket is still flying.
     st.tick(
         &[Input::TapFire {
-            x: gx + 50.0,
-            y: gy,
+            x: gx,
+            y: gy - 60.0,
         }],
         &mut evs,
     );
     assert_eq!(
-        st.gun.as_ref().unwrap().rockets_in_air,
-        1,
-        "returned rocket frees the slot: 0 in air + 1 fired"
+        st.projectiles.len(),
+        2,
+        "second press fires immediately (no lock)"
+    );
+    assert!(
+        st.gun.as_ref().unwrap().rockets_in_air >= 2,
+        "both rockets are tracked in flight"
+    );
+    // Wave-scaled volley: wave 6 adds one queued rocket after the press.
+    st.wave.wave = 6;
+    st.projectiles.clear();
+    let before = st.projectiles.len();
+    st.tick(
+        &[Input::TapFire {
+            x: gx + 50.0,
+            y: gy - 80.0,
+        }],
+        &mut evs,
+    );
+    let after_press = st.projectiles.len();
+    assert!(after_press > before, "volley starts on the press");
+    for _ in 0..8 {
+        st.tick(&[], &mut evs);
+    }
+    assert!(
+        st.projectiles.len() > after_press,
+        "second volley rocket launches shortly after"
     );
 }
 
@@ -449,11 +480,11 @@ fn section8_supply_plane_every_fourth_wave() {
 fn section8_pilot_capture_grants_life_and_respawn() {
     let mut st = quiet(301);
     let mut evs = Vec::new();
-    // Kill the gun twice so one life remains banked.
+    // Kill the gun twice so lives remain banked.
     for _ in 0..2 {
-        if let Some(g) = st.gun.as_ref() {
-            let (gx, gy) = g.body.center();
-            st.radius_kill(gx, gy, 60.0, &mut evs);
+        if let Some(gun) = st.gun.as_mut() {
+            gun.dying = true;
+            gun.anim_ticks = 0;
         }
         for _ in 0..80 {
             st.tick(&[], &mut evs);
@@ -623,37 +654,26 @@ fn section8_bomb_radius_25_and_nuke_75() {
 // §8.5 Supply crates
 
 #[test]
-fn section8_crate_effects() {
-    // Boots: unlimited jumps; Extra Rocket: ammo cap 2 while armored.
-    let mut st = started(501);
+fn section8_gift_protection_aura_blocks_damage() {
+    let mut st = quiet(501);
+    park_gun(&mut st);
     let mut evs = Vec::new();
-    st.apply_crate(CrateKind::MultiJumpBoots, &mut evs);
-    assert!(st.gun.as_ref().unwrap().has_unlimited_jumps());
-    // Boots crate now rejected (already unlimited).
-    assert!(!st.apply_crate(CrateKind::MultiJumpBoots, &mut evs));
-    st.apply_crate(CrateKind::ExtraRocket, &mut evs);
-    assert_eq!(st.gun.as_ref().unwrap().ammo, 2);
-    // Armored cap: with piercing, ammo cannot exceed 2 via ArmorPiercing.
-    st.apply_crate(CrateKind::ArmorPiercing, &mut evs);
-    assert!(st.gun.as_ref().unwrap().piercing);
-    assert_eq!(st.gun.as_ref().unwrap().ammo, 2);
-    // ArmorPiercing again → rejected (already armored).
-    assert!(!st.apply_crate(CrateKind::ArmorPiercing, &mut evs));
-    // EMP: explodes every plane ON screen (`Game.g()` bounds: x+w >= -10 &&
-    // x <= width+10); off-screen planes are unaffected, exactly like the
-    // original. Spawn one on-screen plane for the check.
-    let spawn = loyal_defender_core::waves::PlaneSpawn {
-        kind: PlaneKind::Bomber,
-        x: 200,
-        y: 100,
-        stars: Default::default(),
-        supply: false,
-    };
-    st.spawn_plane(&spawn, &mut evs);
-    st.apply_crate(CrateKind::Emp, &mut evs);
-    let idx = st.planes.len() - 1;
-    assert!(st.planes[idx].crashing, "EMP catches the on-screen plane");
-    assert!(st.planes[idx].on_fire, "EMP fires it (no pilot eject)");
+    assert!(st.apply_crate(CrateKind::ProtectionAura, &mut evs));
+    assert_eq!(
+        st.gun.as_ref().unwrap().aura_ticks,
+        combat::AURA_TICKS,
+        "aura starts at 30 s"
+    );
+    assert_eq!(combat::AURA_TICKS, 750, "30 s at 25 Hz");
+    // A gas-carrier kamikaze (normally three hits at once) is absorbed.
+    let (gx, gy) = st.gun.as_ref().unwrap().body.center();
+    st.spawn_parachute_unit(UnitKind::GasCarrier, gx, gy - 20.0, &mut evs);
+    for _ in 0..40 {
+        st.tick(&[], &mut evs);
+    }
+    let gun = st.gun.as_ref().unwrap();
+    assert!(!gun.dying, "aura absorbs the kamikaze touch");
+    assert_eq!(gun.hit_points, 3, "no hit points lost behind the aura");
 }
 
 // ---------------------------------------------------------------------------
@@ -753,10 +773,11 @@ fn section10_sound_events_flow() {
 fn section11_game_over_after_lives_exhausted() {
     let mut st = started(801);
     let mut evs = Vec::new();
-    for _ in 0..3 {
-        if let Some(g) = st.gun.as_ref() {
-            let (gx, gy) = g.body.center();
-            st.radius_kill(gx, gy, 100.0, &mut evs);
+    // Five lives: five deaths before the run ends.
+    for _ in 0..5 {
+        if let Some(gun) = st.gun.as_mut() {
+            gun.dying = true;
+            gun.anim_ticks = 0;
         }
         for _ in 0..80 {
             st.tick(&[], &mut evs);
@@ -771,12 +792,10 @@ fn section11_game_over_after_lives_exhausted() {
 fn section11_pilot_capture_respawns_dead_gun() {
     let mut st = started(802);
     let mut evs = Vec::new();
-    // Burn all lives: 30-frame death anim + 40-frame game-over delay = 70
-    // ticks per death, so 80 ticks per phase.
-    for _ in 0..3 {
-        if let Some(g) = st.gun.as_ref() {
-            let (gx, gy) = g.body.center();
-            st.radius_kill(gx, gy, 100.0, &mut evs);
+    for _ in 0..5 {
+        if let Some(gun) = st.gun.as_mut() {
+            gun.dying = true;
+            gun.anim_ticks = 0;
         }
         for _ in 0..80 {
             st.tick(&[], &mut evs);
@@ -947,23 +966,46 @@ fn supply_plane_crosses_screen_and_drops_crate_when_shot() {
 }
 
 #[test]
-fn multijump_boots_survive_landing() {
-    let mut st = started(914);
+fn helper_bot_gift_lands_and_fires() {
+    let mut st = quiet(914);
+    flatten_columns(&mut st.terrain, 150, 330, 260);
+    park_gun(&mut st);
     let mut evs = Vec::new();
-    st.planes.clear();
-    for _ in 0..120 {
+    assert!(st.apply_crate(CrateKind::HelperBot, &mut evs));
+    assert_eq!(st.helpers.len(), 1, "gift spawns one helper");
+    assert!(st.helpers[0].parachute.is_some(), "helper parachutes in");
+    for _ in 0..500 {
         st.tick(&[], &mut evs);
+        if st.helpers.first().map(|h| h.landed).unwrap_or(false) {
+            break;
+        }
     }
-    assert!(st.apply_crate(CrateKind::MultiJumpBoots, &mut evs));
-    for _ in 0..10 {
-        st.tick(&[], &mut evs);
-    }
-    let gun = st.gun.as_ref().unwrap();
-    assert!(gun.has_unlimited_jumps());
     assert!(
-        gun.jumps_left > 1000,
-        "landing must preserve unlimited jumps"
+        st.helpers.first().map(|h| h.landed).unwrap_or(false),
+        "helper lands"
     );
+    // An aircraft in the sky draws helper rockets.
+    let spawn = loyal_defender_core::waves::PlaneSpawn {
+        kind: PlaneKind::Bomber,
+        x: 100,
+        y: 40,
+        stars: Default::default(),
+        supply: false,
+    };
+    st.spawn_plane(&spawn, &mut evs);
+    let mut fired = false;
+    for _ in 0..220 {
+        st.tick(&[], &mut evs);
+        if st
+            .projectiles
+            .iter()
+            .any(|p| p.kind == ProjectileKind::PlayerRocket { piercing: false })
+        {
+            fired = true;
+            break;
+        }
+    }
+    assert!(fired, "helper bot fires rockets at aircraft");
 }
 
 // ---------------------------------------------------------------------------
@@ -1046,6 +1088,8 @@ fn p1_gas_carrier_landing_touch_kills_gun() {
     // terrain hump (the chute's contour samples its own left edge column).
     flatten_columns(&mut st.terrain, 200, 280, 260);
     park_gun(&mut st);
+    // Keep the auto-flak from shooting the carrier before it can touch.
+    st.gun.as_mut().unwrap().auto_fire_timer = 100_000;
     let mut evs = Vec::new();
     // Drop the carrier right above the parked gun.
     let (gx, _) = st.gun.as_ref().unwrap().body.center();
@@ -1078,16 +1122,20 @@ fn p1_respawn_applies_upgrade_losses() {
     for seed in 1..600u64 {
         let mut st = quiet(seed as i64);
         let mut evs = Vec::new();
-        assert!(st.apply_crate(CrateKind::MultiJumpBoots, &mut evs));
-        assert!(st.apply_crate(CrateKind::ArmorPiercing, &mut evs));
-        assert!(st.apply_crate(CrateKind::ExtraRocket, &mut evs));
+        {
+            let gun = st.gun.as_mut().unwrap();
+            gun.max_jumps = i32::MAX;
+            gun.jumps_left = i32::MAX;
+            gun.piercing = true;
+            gun.ammo = 2;
+        }
         {
             let gun = st.gun.as_ref().unwrap();
             assert!(gun.has_unlimited_jumps() && gun.piercing && gun.ammo == 2);
         }
-        if let Some(g) = st.gun.as_ref() {
-            let (gx, gy) = g.body.center();
-            st.radius_kill(gx, gy, 60.0, &mut evs);
+        if let Some(gun) = st.gun.as_mut() {
+            gun.dying = true;
+            gun.anim_ticks = 0;
         }
         for _ in 0..combat::DEATH_ANIM_FRAMES {
             st.tick(&[], &mut evs);
@@ -1139,9 +1187,9 @@ fn p1_respawn_applies_upgrade_losses() {
     for seed in 1..20u64 {
         let mut st = quiet(seed as i64);
         let mut evs = Vec::new();
-        if let Some(g) = st.gun.as_ref() {
-            let (gx, gy) = g.body.center();
-            st.radius_kill(gx, gy, 60.0, &mut evs);
+        if let Some(gun) = st.gun.as_mut() {
+            gun.dying = true;
+            gun.anim_ticks = 0;
         }
         for _ in 0..combat::DEATH_ANIM_FRAMES {
             st.tick(&[], &mut evs);
@@ -1218,60 +1266,6 @@ fn p1_supply_plane_crate_drops_only_when_destroyed_midair() {
         .filter(|e| matches!(e, Event::CrateDropped { .. }))
         .count();
     assert_eq!(drops, 1, "no second crate");
-}
-
-/// P2-6 ground truth: `bwx.a()` (d/bwx.java:9-22) rejects an ArmorPiercing
-/// crate outright when the gun is already armored — it does NOT act as an
-/// Extra Rocket (the spec §8.5.3 claim is wrong).
-#[test]
-fn p2_armor_piercing_while_armored_is_plainly_rejected() {
-    let mut st = quiet(502);
-    let mut evs = Vec::new();
-    assert!(st.apply_crate(CrateKind::ArmorPiercing, &mut evs));
-    st.gun.as_mut().unwrap().ammo = 1;
-    assert!(!st.apply_crate(CrateKind::ArmorPiercing, &mut evs));
-    let gun = st.gun.as_ref().unwrap();
-    assert!(gun.piercing);
-    assert_eq!(gun.ammo, 1, "no Extra-Rocket fallthrough (bwx.java)");
-}
-
-/// P2-7 ground truth: `Game.g()` (Game.java:393-403) → `bvk.a()` = on fire +
-/// `c()` catch fire — EMP planes spin-crash, they do not instantly explode,
-/// and fired planes never eject pilots (`bvk.c()` line 99: `|| this.f`).
-#[test]
-fn p2_emp_planes_catch_fire_and_crash() {
-    let mut st = quiet(503);
-    let mut evs = Vec::new();
-    let spawn = loyal_defender_core::waves::PlaneSpawn {
-        kind: PlaneKind::Bomber,
-        x: 200,
-        y: 100,
-        stars: Default::default(),
-        supply: false,
-    };
-    st.spawn_plane(&spawn, &mut evs);
-    assert!(st.apply_crate(CrateKind::Emp, &mut evs));
-    let idx = st.planes.len() - 1;
-    assert!(st.planes[idx].crashing && st.planes[idx].on_fire);
-    assert!(
-        st.planes[idx].crash_spin != f32::NEG_INFINITY,
-        "the plane is crashing, not instantly removed"
-    );
-    assert!(
-        !evs.iter().any(|e| matches!(e, Event::PilotEjected { .. })),
-        "EMP-fired planes never eject"
-    );
-    // The crash resolves into a destruction event later on.
-    for _ in 0..400 {
-        st.tick(&[], &mut evs);
-        if st.planes.is_empty() {
-            break;
-        }
-    }
-    assert!(st.planes.is_empty(), "the EMP'd plane eventually resolves");
-    assert!(evs
-        .iter()
-        .any(|e| matches!(e, Event::PlaneDestroyed { .. })));
 }
 
 /// P2-8 ground truth: a bomb touching a ground unit mid-air kills it and
@@ -1494,5 +1488,285 @@ fn p2_floating_text_rises_ratio_times_ten_per_frame() {
         (y0 - y1 - expected).abs() < 1e-4,
         "rise {}/tick, expected {expected}",
         y0 - y1
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Loyal Defender enhancement profile (v1.0.2)
+
+/// Three enemy hits destroy the gun; each hit is announced and the short
+/// post-hit grace window stops one volley from draining everything at once.
+#[test]
+fn enhancements_three_hits_to_die() {
+    let mut st = quiet(1201);
+    park_gun(&mut st);
+    let mut evs = Vec::new();
+    for shot in 0..3 {
+        let (gx, gy) = st.gun.as_ref().unwrap().body.center();
+        st.projectiles.push(Projectile {
+            body: Body::new(gx - 2.0, gy - 2.0, 4, 4, Contour::BottomLeft),
+            kind: ProjectileKind::ChopperBullet,
+            vx: 0.0,
+            vy: 0.0,
+            radius: 2,
+            shooter: None,
+        });
+        st.tick(&[], &mut evs);
+        if shot < 2 {
+            assert!(
+                !st.gun.as_ref().unwrap().dying,
+                "survives enemy hit {}",
+                shot + 1
+            );
+            assert_eq!(st.gun.as_ref().unwrap().hit_points, 2 - shot);
+        }
+        // Let the 20-tick hurt grace window expire.
+        for _ in 0..21 {
+            st.tick(&[], &mut evs);
+        }
+    }
+    assert!(
+        st.gun.as_ref().map(|g| g.dying).unwrap_or(true),
+        "third hit destroys the gun"
+    );
+    assert!(evs.iter().any(|e| matches!(e, Event::PlayerHit { .. })));
+}
+
+/// Protection aura absorbs an enemy bullet without losing a hit point.
+#[test]
+fn enhancements_aura_absorbs_bullets() {
+    let mut st = quiet(1202);
+    park_gun(&mut st);
+    let mut evs = Vec::new();
+    assert!(st.apply_crate(CrateKind::ProtectionAura, &mut evs));
+    let (gx, gy) = st.gun.as_ref().unwrap().body.center();
+    st.projectiles.push(Projectile {
+        body: Body::new(gx - 2.0, gy - 2.0, 4, 4, Contour::BottomLeft),
+        kind: ProjectileKind::ChopperBullet,
+        vx: 0.0,
+        vy: 0.0,
+        radius: 2,
+        shooter: None,
+    });
+    st.tick(&[], &mut evs);
+    let gun = st.gun.as_ref().unwrap();
+    assert_eq!(gun.hit_points, 3, "aura absorbs the hit");
+    assert!(!gun.dying);
+    assert!(!evs.iter().any(|e| matches!(e, Event::PlayerHit { .. })));
+}
+
+/// Clearing a level restores the gun's three hit points.
+#[test]
+fn enhancements_heal_after_level_cleared() {
+    let mut st = started(1203);
+    let mut evs = Vec::new();
+    st.gun.as_mut().unwrap().hit_points = 1;
+    st.planes.clear();
+    st.wave.planes_spawned = 1;
+    st.wave.planes_destroyed = 1;
+    for _ in 0..50 {
+        st.tick(&[], &mut evs);
+        if st.gun.as_ref().map(|g| g.hit_points).unwrap_or(0) == 3 {
+            break;
+        }
+    }
+    assert_eq!(
+        st.gun.as_ref().unwrap().hit_points,
+        3,
+        "wave clear heals the gun"
+    );
+}
+
+/// Auto-flak keeps targeting paratroopers after they land.
+#[test]
+fn enhancements_auto_flak_targets_landed_soldiers() {
+    let mut st = quiet(1204);
+    flatten_columns(&mut st.terrain, 0, 480, 260);
+    park_gun(&mut st);
+    let mut evs = Vec::new();
+    // Keep auto-flak quiet during the descent.
+    st.gun.as_mut().unwrap().auto_fire_timer = 100_000;
+    st.spawn_parachute_unit(UnitKind::DudCarrier, 300.0, 60.0, &mut evs);
+    let idx = st.units.len() - 1;
+    for _ in 0..600 {
+        st.tick(&[], &mut evs);
+        if st.units[idx].parachute.is_none() {
+            break;
+        }
+    }
+    assert!(st.units[idx].parachute.is_none(), "soldier landed");
+    let before_hp = st.units[idx].hp;
+    st.gun.as_mut().unwrap().auto_fire_timer = 0;
+    let mut hit = false;
+    for _ in 0..150 {
+        st.tick(&[], &mut evs);
+        if st.units[idx].dying || st.units[idx].hp < before_hp {
+            hit = true;
+            break;
+        }
+    }
+    assert!(hit, "grounded soldiers stay targetable");
+}
+
+/// Crashes tilt into a gradual dive and end in a dedicated ground-impact
+/// explosion (never a flip or a midair fireball at the moment of impact).
+#[test]
+fn enhancements_plane_crash_dives_and_impacts() {
+    let mut st = quiet(1205);
+    let mut evs = Vec::new();
+    let spawn = loyal_defender_core::waves::PlaneSpawn {
+        kind: PlaneKind::Bomber,
+        x: 200,
+        y: 60,
+        stars: Default::default(),
+        supply: false,
+    };
+    st.spawn_plane(&spawn, &mut evs);
+    let idx = st.planes.len() - 1;
+    {
+        let p = &mut st.planes[idx];
+        p.crashing = true;
+        p.body.no_terrain = false;
+        p.dir = 1.0;
+        p.crash_spin = 0.0;
+        p.crash_fall = combat::CRASH_FALL_START;
+        p.crash_drift = 0.0;
+    }
+    let mut max_tilt: f32 = 0.0;
+    let mut impact = false;
+    for _ in 0..800 {
+        st.tick(&[], &mut evs);
+        if let Some(p) = st.planes.get(idx) {
+            max_tilt = max_tilt.max(p.crash_spin.abs());
+        }
+        if evs.iter().any(|e| {
+            matches!(
+                e,
+                Event::Explosion {
+                    kind: ExplosionKind::CrashImpact,
+                    ..
+                }
+            )
+        }) {
+            impact = true;
+            break;
+        }
+    }
+    assert!(impact, "crash ends in a ground-impact explosion");
+    assert!(
+        max_tilt <= combat::CRASH_TILT_MAX + 0.1,
+        "dive tilt stays bounded (no flip): {max_tilt}"
+    );
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        Event::PlaneDestroyed {
+            midair_fireball: false,
+            ..
+        }
+    )));
+}
+
+/// A gift crate lands, announces its name and can be picked up.
+#[test]
+fn enhancements_gift_crate_lands_and_announces() {
+    let mut st = quiet(1206);
+    flatten_columns(&mut st.terrain, 0, 480, 260);
+    let mut evs = Vec::new();
+    st.crates.push(Crate {
+        body: Body::new(60.0, 40.0, 17, 20, Contour::BottomLeft),
+        kind: CrateKind::HelperBot,
+        speed: 8.0,
+        landed: false,
+        label_shown: false,
+    });
+    for _ in 0..200 {
+        st.tick(&[], &mut evs);
+        if st.crates.first().map(|c| c.landed).unwrap_or(false) {
+            break;
+        }
+    }
+    assert!(
+        st.crates.first().map(|c| c.landed).unwrap_or(false),
+        "crate rests on the ground"
+    );
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        Event::CrateLanded {
+            kind: CrateKind::HelperBot,
+            ..
+        }
+    )));
+}
+
+/// A falling gift box smashes through aircraft on its way down.
+#[test]
+fn enhancements_falling_gift_smashes_aircraft() {
+    let mut st = quiet(1207);
+    let mut evs = Vec::new();
+    let spawn = loyal_defender_core::waves::PlaneSpawn {
+        kind: PlaneKind::Bomber,
+        x: 200,
+        y: 110,
+        stars: Default::default(),
+        supply: false,
+    };
+    st.spawn_plane(&spawn, &mut evs);
+    let plane_idx = st.planes.len() - 1;
+    st.crates.push(Crate {
+        body: Body::new(210.0, 60.0, 17, 20, Contour::BottomLeft),
+        kind: CrateKind::ProtectionAura,
+        speed: 8.0,
+        landed: false,
+        label_shown: false,
+    });
+    let mut smashed = false;
+    for _ in 0..60 {
+        st.tick(&[], &mut evs);
+        if evs
+            .iter()
+            .any(|e| matches!(e, Event::PlaneDestroyed { .. }))
+        {
+            smashed = true;
+            break;
+        }
+    }
+    assert!(
+        smashed,
+        "gift box destroys an aircraft it touches (plane #{plane_idx})"
+    );
+}
+
+/// The enhanced walk is faster than the original and eases in smoothly.
+#[test]
+#[allow(clippy::assertions_on_constants)]
+fn enhancements_walk_is_fast_and_smooth() {
+    assert!(
+        combat::WALK_SPEED >= 2.5,
+        "walk speed is at least 2x the original 1.2"
+    );
+    let mut st = started(1208);
+    flatten_columns(&mut st.terrain, 0, 480, 260);
+    park_gun(&mut st);
+    st.planes.clear();
+    let mut evs = Vec::new();
+    let x0 = st.gun.as_ref().unwrap().body.x;
+    st.tick(&[Input::Walk { dir: 1 }], &mut evs);
+    let v1 = st.gun.as_ref().unwrap().walk_speed;
+    assert!(
+        v1 > 0.0 && v1 < combat::WALK_SPEED,
+        "acceleration starts below top speed"
+    );
+    for _ in 0..20 {
+        st.tick(&[Input::Walk { dir: 1 }], &mut evs);
+    }
+    let gun = st.gun.as_ref().unwrap();
+    assert!(
+        (gun.walk_speed - combat::WALK_SPEED).abs() < 1e-3,
+        "speed reaches the top target"
+    );
+    assert!(
+        gun.body.x > x0 + 40.0,
+        "walked a clear distance ({} px)",
+        gun.body.x - x0
     );
 }
