@@ -17,3 +17,6 @@ Loyal-Defender-*.zip
 # Local CI scratch (diagnostics, oracles) — never committed
 _ci_artifacts/
 _tools/
+scripts/__pycache__/
+__pycache__/
+*.pyc
