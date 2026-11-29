@@ -715,31 +715,6 @@ impl App {
         self.fx
             .draw_banners(&self.assets, screen_width(), screen_height(), u);
         self.fx.draw_overlays();
-
-        // Temporary CI touch diagnostic: the first pointer lets emulator
-        // screenshots reveal the raw and UI-scaled coordinates received by
-        // Macroquad while a scripted press is held.
-        if cfg!(target_os = "android") {
-            if let Some(touch) = touches().first() {
-                let logical = ui::touch_screen_pos(touch.position);
-                draw_circle(logical.x, logical.y, 8.0, RED);
-                draw_text(
-                    format!(
-                        "{:?} raw {:.0},{:.0} ui {:.1},{:.1} dpi {:.2}",
-                        touch.phase,
-                        touch.position.x,
-                        touch.position.y,
-                        logical.x,
-                        logical.y,
-                        screen_dpi_scale()
-                    ),
-                    8.0,
-                    24.0,
-                    14.0,
-                    RED,
-                );
-            }
-        }
     }
 
     // ------------------------------------------------------------------
