@@ -13,3 +13,7 @@ parity/java-units/out/
 # --- Release outputs (should only ever exist on CI runners) ---
 *.apk
 Loyal-Defender-*.zip
+
+# Local CI scratch (diagnostics, oracles) — never committed
+_ci_artifacts/
+_tools/

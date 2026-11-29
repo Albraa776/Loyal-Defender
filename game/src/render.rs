@@ -8,6 +8,13 @@
 //! `Texture2D::update_part`. Baked decoration rectangles in the pixel array
 //! are re-skinned with the real sprites through alpha masks (presentation
 //! only — collision stays on the core rectangles).
+//!
+//! Coordinate convention: the core world is **y-down**, exactly like the
+//! original `SurfaceView`/`Canvas` engine. `terrain.pixels` row 0 is the top
+//! of the sky, the heightmap/surface rows are large y near the screen bottom,
+//! planes spawn at small (or negative) y, and gravity is +y. The world camera
+//! built by [`world_view`] must therefore map world y to screen y in the same
+//! direction as [`WorldView::to_screen`] / [`WorldView::to_world`].
 
 use macroquad::prelude::*;
 
@@ -31,16 +38,34 @@ pub struct WorldView {
     pub oy: f32,
 }
 
-/// Build the letterboxed world camera + view. `shake` shifts the display rect.
+/// Build the letterboxed world camera + view for the current screen.
+/// `shake` shifts the display rect.
 pub fn world_view(world_w: f32, world_h: f32, shake: Vec2) -> (Camera2D, WorldView) {
-    let sw = screen_width();
-    let sh = screen_height();
+    world_view_for(world_w, world_h, screen_width(), screen_height(), shake)
+}
+
+/// Pure [`world_view`] for an explicit screen size (unit-testable without a
+/// window or GPU).
+fn world_view_for(
+    world_w: f32,
+    world_h: f32,
+    sw: f32,
+    sh: f32,
+    shake: Vec2,
+) -> (Camera2D, WorldView) {
     let scale = (sw / world_w).min(sh / world_h).max(0.05);
     let vw = sw / scale;
     let vh = sh / scale;
     let x0 = world_w / 2.0 - vw / 2.0 + shake.x;
     let y0 = world_h / 2.0 - vh / 2.0 + shake.y;
-    let cam = Camera2D::from_display_rect(Rect::new(x0, y0, vw, vh));
+    // Macroquad 0.4's `Camera2D::from_display_rect` gives a positive-height
+    // rect y-UP world space for screen passes (it negates the y zoom
+    // internally), mirroring every world draw — terrain at the top, sky at
+    // the bottom, sprites upside down. Passing a negative-height rect makes
+    // world y increase downward, matching the core world and
+    // `WorldView::to_screen`/`to_world`. The rect's y is its bottom edge; the
+    // height extends upward to `y0`, so the visible world rect is unchanged.
+    let cam = Camera2D::from_display_rect(Rect::new(x0, y0 + vh, vw, -vh));
     let view = WorldView {
         scale,
         ox: -x0 * scale,
@@ -52,8 +77,11 @@ pub fn world_view(world_w: f32, world_h: f32, shake: Vec2) -> (Camera2D, WorldVi
 impl WorldView {
     /// World-space rect currently visible (including letterbox margins).
     pub fn visible_rect(&self) -> Rect {
-        let sw = screen_width();
-        let sh = screen_height();
+        self.visible_rect_for(screen_width(), screen_height())
+    }
+
+    /// Pure [`visible_rect`](Self::visible_rect) for an explicit screen size.
+    fn visible_rect_for(&self, sw: f32, sh: f32) -> Rect {
         Rect::new(
             -self.ox / self.scale,
             -self.oy / self.scale,
@@ -1205,6 +1233,18 @@ fn draw_texts(state: &GameState, assets: &Assets, scale: f32) {
 mod tests {
     use super::*;
 
+    /// Project a world point through the world camera to logical screen
+    /// coordinates (y down, origin top-left), mirroring what the GPU does.
+    fn project(cam: &Camera2D, x: f32, y: f32, sw: f32, sh: f32) -> Vec2 {
+        let clip = cam.matrix() * Vec4::new(x, y, 0.0, 1.0);
+        let ndc = Vec2::new(clip.x / clip.w, clip.y / clip.w);
+        Vec2::new((ndc.x * 0.5 + 0.5) * sw, (0.5 - ndc.y * 0.5) * sh)
+    }
+
+    fn assert_close(a: f32, b: f32) {
+        assert!((a - b).abs() < 1e-3, "expected {b}, got {a}");
+    }
+
     #[test]
     fn world_view_screen_world_roundtrip() {
         let view = WorldView {
@@ -1217,6 +1257,68 @@ mod tests {
         let back = view.to_world(screen);
         assert!((back.x - world.x).abs() < 1e-4);
         assert!((back.y - world.y).abs() < 1e-4);
+    }
+
+    /// The core world is y-down: ground/surface rows are large y (screen
+    /// bottom) and planes fly at small y (screen top). The camera must render
+    /// it the same way `to_screen` maps it, or the world appears upside down
+    /// (the original defect: terrain hills at the top, sky/clouds below).
+    #[test]
+    fn camera_maps_ground_low_and_planes_high() {
+        let (sw, sh) = (320.0, 180.0);
+        let (cam, view) = world_view_for(sw, sh, sw, sh, Vec2::ZERO);
+
+        // Ground surface near the bottom of the world, per core generation
+        // (top of ground 4/5..19/20 of world height).
+        let ground = Vec2::new(160.0, 153.0);
+        let plane = Vec2::new(160.0, 20.0);
+        let ground_screen = project(&cam, ground.x, ground.y, sw, sh);
+        let plane_screen = project(&cam, plane.x, plane.y, sw, sh);
+
+        assert!(ground_screen.y > sh * 0.5, "ground must be in lower half");
+        assert!(plane_screen.y < sh * 0.5, "plane must be in upper half");
+        assert!(
+            plane_screen.y < ground_screen.y,
+            "small world y (sky) must be above large world y (ground)"
+        );
+
+        // Camera projection and touch mapping agree: a tap where the player
+        // sees the ground lands on the ground in world space.
+        for p in [ground, plane, Vec2::new(0.0, 0.0), Vec2::new(sw, sh)] {
+            let cam_screen = project(&cam, p.x, p.y, sw, sh);
+            let view_screen = view.to_screen(p.x, p.y);
+            assert_close(cam_screen.x, view_screen.x);
+            assert_close(cam_screen.y, view_screen.y);
+            let back = view.to_world(cam_screen);
+            assert_close(back.x, p.x);
+            assert_close(back.y, p.y);
+        }
+    }
+
+    /// Letterboxed viewports must keep the same orientation and place the
+    /// visible world rect exactly on the screen (background and terrain are
+    /// drawn in that rect with positive height; nothing is vertically
+    /// flipped).
+    #[test]
+    fn letterboxed_camera_keeps_background_upright() {
+        let (sw, sh) = (800.0, 480.0);
+        let (world_w, world_h) = (480.0, 320.0);
+        let (cam, view) = world_view_for(world_w, world_h, sw, sh, Vec2::ZERO);
+
+        let rect = view.visible_rect_for(sw, sh);
+        let top_left = project(&cam, rect.x, rect.y, sw, sh);
+        let bottom_right = project(&cam, rect.x + rect.w, rect.y + rect.h, sw, sh);
+        assert_close(top_left.x, 0.0);
+        assert_close(top_left.y, 0.0);
+        assert_close(bottom_right.x, sw);
+        assert_close(bottom_right.y, sh);
+
+        // A point higher in the world (smaller y) is drawn higher on screen:
+        // the background's sky row stays at the top, its water row at the
+        // bottom.
+        let sky = project(&cam, rect.x + rect.w / 2.0, rect.y + 4.0, sw, sh);
+        let water = project(&cam, rect.x + rect.w / 2.0, rect.y + rect.h - 4.0, sw, sh);
+        assert!(sky.y < water.y);
     }
 
     #[test]

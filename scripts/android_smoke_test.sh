@@ -5,8 +5,9 @@
 #   Welcome -> SETTINGS -> toggle PARTICLES (persist save.json) -> Back
 #   -> PLAY -> EASY (match starts) -> fire a rocket
 # After every scripted tap it captures `adb exec-out screencap -p` and asserts
-# the screen actually CHANGED (ImageMagick `compare -metric AE` with a fuzz
-# margin, vs the previous frame) so dead taps / wrong coordinates fail loudly.
+# the screen actually CHANGED (absolute pixel difference with a fuzz margin
+# over the content band, via scripts/png_band_ae.py) so dead taps / wrong
+# coordinates fail loudly.
 # Finally asserts the persisted save.json (via adb root — emulator images only,
 # the release APK is not debuggable) and scans logcat once for fatal errors.
 set -euo pipefail
@@ -17,7 +18,9 @@ emit_err() {
   local msg="$1"
   local enc
   enc="$(printf '%s' "$msg" | tail -c 3500 | python3 -c "import sys; print(sys.stdin.read().replace('%','%25').replace('\r','').replace('\n','%0A'))")"
-  echo "::error::$enc"
+  # Always stderr: callers such as check_pid run inside command substitutions,
+  # where stdout would be captured instead of reaching the CI log.
+  echo "::error::$enc" >&2
 }
 
 APK="$(ls artifacts/Loyal-Defender-v*.apk | head -1)"
@@ -44,9 +47,17 @@ SDK="$(adb shell getprop ro.build.version.sdk | tr -d '\r\n')"
 echo "Installing $APK on Android $REL (API $SDK)"
 mkdir -p test-results
 LOGCAT_FILE="test-results/logcat-api${SDK}.txt"
+# Keep a clean per-run file, then append snapshots: one after launch and one in
+# the EXIT trap. Very chatty images can recycle a short ring buffer and lose the
+# launch window, so capture 200k lines from every buffer instead of the last
+# 2k main-buffer lines.
+: > "$LOGCAT_FILE"
+snapshot_logcat() {
+  timeout 30s adb logcat -d -t 200000 -b all -v threadtime >> "$LOGCAT_FILE" 2>/dev/null || true
+}
 capture_final_logcat() {
   local status=$?
-  timeout 15s adb logcat -d -t 2000 -v threadtime > "$LOGCAT_FILE" 2>/dev/null || true
+  snapshot_logcat
   if [ ! -s "$LOGCAT_FILE" ]; then
     echo "::warning::No logcat data captured for Android API $SDK"
     if [ "$status" -eq 0 ]; then
@@ -69,17 +80,17 @@ adb logcat -c
 # Helpers
 # ---------------------------------------------------------------------------
 
-# Absolute-difference pixel count between two PNGs (ImageMagick compare AE),
-# restricted to the CONTENT BAND of the capture. Some emulator/API combinations
-# return the physical panel frame (portrait) with the landscape game surface
-# letterboxed inside it (SurfaceFlinger "rejecting buffer" fallback), so the
-# game only repaints a fraction of the screenshot. Comparing against total
-# screenshot pixels makes a full-screen UI transition mathematically
-# unreachable; the band is derived from the first frame (-trim bbox).
-# $1 = fuzz percent, $2 $3 = files.
-# UNQUOTED on use: "magick compare" must word-split into two commands.
-AE_COUNT="$(command -v magick >/dev/null 2>&1 && echo 'magick compare' || echo 'compare')"
-MAGICK="$(command -v magick >/dev/null 2>&1 && echo magick || echo convert)"
+# Absolute-difference pixel count between two PNGs, restricted to the CONTENT
+# BAND of the capture. Some emulator/API combinations return the physical panel
+# frame (portrait) with the landscape game surface letterboxed inside it
+# (SurfaceFlinger "rejecting buffer" fallback), so the game only repaints a
+# fraction of the screenshot. Comparing against total screenshot pixels makes
+# a full-screen UI transition mathematically unreachable; the band is derived
+# from the first frame as the pixels that differ from its top-left corner.
+# All image math uses the stdlib-only helper, so no external image tools are
+# required.
+# PNGTOOL is intentionally word-split on use ("python3 <script>").
+PNGTOOL="python3 $(dirname "$0")/png_band_ae.py"
 FATAL_RE="FATAL EXCEPTION|UnsatisfiedLinkError|SIGSEGV|SIGABRT|panicked at|EGL_BAD"
 # Android 5.0's x86 emulator emits this recoverable renderer diagnostic while
 # creating its initial EGL sync object. Exclude only that platform-generated
@@ -91,23 +102,42 @@ check_fatal_logcat() {
   local stage="$1"
   local log
   local fatal
-  log="$(adb logcat -d 2>/dev/null || true)"
-  fatal="$(echo "$log" | grep -E "$FATAL_RE" | grep -Ev "$IGNORED_EGL_RE" || true)"
+  log="$(adb logcat -d -t 200000 -b all 2>/dev/null || true)"
+  fatal="$(printf '%s\n' "$log" | grep -E "$FATAL_RE" | grep -Ev "$IGNORED_EGL_RE" || true)"
   if [ -n "$fatal" ]; then
-    local tail
-    tail="$(echo "$fatal" | tail -n 60 || true)"
-    emit_err "Fatal error in Android $REL logcat after $stage: $tail"
+    local tail msg
+    tail="$(printf '%s\n' "$fatal" | tail -n 60 || true)"
+    msg="Fatal error in Android $REL logcat after $stage: $tail"
+    emit_err "$msg" || echo "$msg" >&2
     exit 1
   fi
 }
 
+# Print ONLY the pid on stdout. All diagnostics go to stderr: call sites use
+# PID="$(check_pid ...)", so a stdout message would be captured into $PID and
+# the subsequent exit would otherwise vanish silently.
 check_pid() {
   local stage="$1"
-  local pid
+  local pid log oom msg
   pid="$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r\n' || true)"
   if [ -z "$pid" ]; then
+    # An app FATAL is the strongest diagnosis; report it first.
     check_fatal_logcat "$stage (process gone)"
-    emit_err "App exited during $stage on Android $REL (API $SDK) with no fatal logcat line — aborting."
+
+    # No app FATAL: distinguish an emulator/guest low-memory kill (e.g. API 36
+    # google_apis_ps16k on a 2GB emulator) from a silent app exit. The OOM is an
+    # environment limit, but the leg still fails.
+    log="$(adb logcat -d -t 200000 -b all 2>/dev/null || true)"
+    oom="$(printf '%s\n' "$log" | grep -Ei '(lowmemorykiller|lmkd).*(kill|oom|died)' || true)"
+    if [ -n "$oom" ]; then
+      oom="$(printf '%s\n' "$oom" | tail -n 5 | tr '\n' ' ')"
+      msg="App process killed during $stage on Android $REL (API $SDK) by the guest lowmemorykiller (environment OOM, not an app FATAL): $oom"
+      emit_err "$msg" >&2 || echo "$msg" >&2
+      echo "Environment OOM during $stage on Android $REL (API $SDK): lowmemorykiller activity with no app FATAL; failing the leg as an emulator memory limit." >&2
+    else
+      msg="App exited during $stage on Android $REL (API $SDK) with no fatal logcat line — aborting."
+      emit_err "$msg" >&2 || echo "$msg" >&2
+    fi
     exit 1
   fi
   echo "$pid"
@@ -157,15 +187,27 @@ tap_instant() {
   adb shell input tap "$1" "$2"
 }
 
-# Crop both frames to the content band and return the AE count (0 when the
-# comparison cannot be measured; callers treat 0 as "no change").
+# Count pixels inside the content band whose per-channel difference exceeds
+# the fuzz threshold. Both frames must share dimensions. Decoder/parse errors
+# are printed by the helper (stderr) and treated as 0; callers then fail
+# loudly with the stage name and diagnostics.
 band_ae() {
-  local before="$1" after="$2" fuzz="$3" out n
-  "$MAGICK" "$before" -crop "$BAND" +repage /tmp/band_before.png 2>/dev/null || true
-  "$MAGICK" "$after" -crop "$BAND" +repage /tmp/band_after.png 2>/dev/null || true
-  out="$($AE_COUNT -metric AE -fuzz "$fuzz" /tmp/band_before.png /tmp/band_after.png null: 2>&1 | tail -n 1 || true)"
-  n="$(echo "$out" | grep -Eo '[0-9]+' | head -n 1 || true)"
-  echo "${n:-0}"
+  local before="$1" after="$2" fuzz="$3" n
+  if ! n="$($PNGTOOL ae --band "$BAND" --fuzz "$fuzz" "$before" "$after" | tr -d '\r\n')"; then
+    n=0
+  fi
+  case "$n" in
+    ''|*[!0-9]*) n=0 ;;
+  esac
+  printf '%s\n' "$n"
+}
+
+# Print image dimensions and the current band before a failed transition.
+emit_frame_diag() {
+  local before="$1" after="$2" before_dims after_dims
+  before_dims="$($PNGTOOL dims "$before" 2>/dev/null | tr -d '\r\n' || echo '?')"
+  after_dims="$($PNGTOOL dims "$after" 2>/dev/null | tr -d '\r\n' || echo '?')"
+  echo "Frame diagnostics: ${before} ${before_dims}, ${after} ${after_dims}, band ${BAND:-none}"
 }
 
 # Assert two frames differ by at least $2 AE pixels inside the content band.
@@ -173,6 +215,7 @@ assert_changed() {
   local stage="$1" min_ae="$2" fuzz="$3" before="$4" after="$5" ae
   ae="$(band_ae "$before" "$after" "$fuzz")"
   if [ "$ae" -lt "$min_ae" ]; then
+    emit_frame_diag "$before" "$after"
     emit_err "'$stage' tap had no visible effect on Android $REL: only $ae pixels changed in the ${BAND_W}x${BAND_H} content band (need >= $min_ae, fuzz $fuzz%). Wrong tap coordinates or stuck UI?"
     exit 1
   fi
@@ -183,6 +226,8 @@ assert_changed() {
 START_OUT="$(adb shell am start -W -n "$PKG/.MainActivity" 2>&1 || true)"
 echo "$START_OUT"
 sleep 12
+# Retain the launch window before later chatty stages can recycle the buffer.
+snapshot_logcat
 
 PID1="$(check_pid "launch")"
 check_fatal_logcat "launch"
@@ -255,12 +300,14 @@ echo "Tap plan: $(echo "$TAPS" | tr '\n' ' ')"
 # (uniform border = letterbox bars from the physical-panel screencap fallback).
 # ---------------------------------------------------------------------------
 capture_or_die test-results/f_welcome.png
-BAND="$("$MAGICK" test-results/f_welcome.png -format '%@' info: 2>/dev/null | tr -d '\r\n')"
-case "$BAND" in
-  *x*+*) : ;;
-  *) BAND="" ;;
-esac
-if [ -z "$BAND" ]; then
+# The helper prints the bounding box of pixels that differ from the top-left
+# corner (letterbox bars are uniform black), or the full frame when the game
+# paints everything.
+if ! BAND="$($PNGTOOL band test-results/f_welcome.png | tr -d '\r\n')"; then
+  emit_err "Could not derive the content band from the welcome screenshot"
+  exit 1
+fi
+if [[ ! "$BAND" =~ ^[0-9]+x[0-9]+[+][0-9]+[+][0-9]+$ ]]; then
   emit_err "Could not derive the content band from the welcome screenshot (got '$BAND')"
   exit 1
 fi
@@ -292,6 +339,7 @@ if [ "$settings_ae" -lt "$TRANSITION_MIN" ]; then
   settings_ae="$(band_ae test-results/f_welcome.png test-results/f_settings.png 2)"
 fi
 if [ "$settings_ae" -lt "$TRANSITION_MIN" ]; then
+  emit_frame_diag test-results/f_welcome.png test-results/f_settings.png
   emit_err "Welcome->Settings tap failed on Android $REL: only $settings_ae pixels changed in the ${BAND_W}x${BAND_H} content band (need >= $TRANSITION_MIN)."
   exit 1
 fi

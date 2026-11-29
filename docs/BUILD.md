@@ -62,17 +62,28 @@ a matching NDK/SDK.
    `scripts/android_smoke_test.sh` drives the real UI on each leg: Welcome →
    SETTINGS → toggle PARTICLES → Back → PLAY → EASY → fire a rocket. After
    every scripted tap it screenshots the device and asserts the screen actually
-   changed (ImageMagick `compare -metric AE` with a fuzz margin vs the previous
-   frame), configures explicit landscape emulated displays, re-derives tap
-   coordinates from the app's own layout math, asserts
-   the persisted particle setting before and after a process restart via
-   `adb root` (emulator images only — the release APK is not debuggable), then
-   installs the latest published APK, creates real save data, updates it in
-   place to the candidate, and confirms that save data still loads. It scans logcat for
-   `FATAL EXCEPTION | UnsatisfiedLinkError | SIGSEGV | SIGABRT | panicked at | EGL_BAD`.
+   changed. Comparison runs inside the **content band** the game actually
+   paints (derived once from the first frame; some emulator/API combinations
+   return the physical panel frame with the landscape surface letterboxed
+   inside it) using pure-stdlib `scripts/png_band_ae.py` — no ImageMagick on
+   the emulator jobs. It configures explicit landscape emulated displays,
+   re-derives tap coordinates from the app's own layout math (a held synthetic
+   swipe with an instant-tap fallback, because some API levels coalesce
+   injected down+up), asserts the persisted particle setting before and after
+   a process restart via `adb root` (emulator images only — the release APK is
+   not debuggable), then installs the latest published APK, creates real save
+   data, updates it in place to the candidate, and confirms that save data
+   still loads. It scans logcat for
+   `FATAL EXCEPTION | UnsatisfiedLinkError | SIGSEGV | SIGABRT | panicked at | EGL_BAD`
+   and classifies a gone-process run with `lowmemorykiller` activity but no app
+   fatal line as an explicit environment-OOM failure.
    Per-API logcat diagnostics are uploaded for every emulator leg. APK and
    source workflow artifacts are unapproved build outputs until all required
-   checks pass; publishing on `v*` tags requires all seven legs green.
+   checks pass; publishing on `v*` tags requires all six blocking legs (API
+   21/22/28/30/34/35) green. The API 36 leg still runs and reports, but an
+   environment OOM in its `google_apis_ps16k` guest on hosted runners
+   (`lowmemorykiller` storm; the same 16 KB loader path as API 35, which stays
+   blocking) does not block publishing.
 
 7. **Outputs** —
    `Loyal-Defender-v{VERSION_NAME}.apk` and
