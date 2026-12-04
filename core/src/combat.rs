@@ -77,7 +77,7 @@ pub const DIG_PATH_STEP: f32 = 4.0;
 /// Surface-search depth for walking = house sprite height / 2 (`bwh.a`).
 pub const SURFACE_SEARCH_DEPTH: i32 = crate::terrain::HOUSE_H / 2;
 /// Walk speed multiplier. The original used ±1.2; the enhanced profile uses
-/// ±2.6 (≈2.2× faster) with smooth acceleration so the gun can dodge
+/// ±3.0 (≈2.5× faster) with smooth acceleration so the gun can dodge
 /// paratroopers instead of being caught flat-footed.
 pub const WALK_SPEED: f32 = 3.0;
 /// Walk acceleration / braking per tick (smooth start and stop).

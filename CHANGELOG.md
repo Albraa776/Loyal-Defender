@@ -23,7 +23,9 @@ Version code 4. Updates in place over every earlier build.
   props, and exhaust trails.
 - Jump is snappier: higher impulse, stronger gravity, faster swipe recognition
   and a short input buffer.
-- All 30 existing sound effects were replaced with remastered versions.
+- All 30 existing sound effects were replaced with remastered versions, plus
+  `plane_hit`/`plane_debris` (32 SFX); the APK ships 34 OGGs including the two
+  music loops.
 
 ### Fixed
 

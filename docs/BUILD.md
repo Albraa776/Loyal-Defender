@@ -145,8 +145,9 @@ cargo-quad-apk splices into miniquad's `MainActivity.java` before javac
 - **Split-screen**: entering split-screen resizes the window without
   restarting the activity (the packager hardcodes
   `android:configChanges="orientation|keyboardHidden|screenSize"`); the world
-  re-adapts to the viewport drift — menus rebuild, an active match restarts
-  at the settled size. `smallestScreenSize` cannot be added to the activity
+  re-adapts to the viewport drift in place - menus rebuild, and an active match
+  keeps running at the settled size (v1.1.0 no longer restarts it).
+  `smallestScreenSize` cannot be added to the activity
   attributes (duplicate `configChanges` attribute = aapt2 error).
 - **Menus are pointer-only**: no D-pad/keyboard focus traversal yet; Android
   TV remote navigation is future work. The Back key works everywhere.

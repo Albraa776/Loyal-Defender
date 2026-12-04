@@ -57,8 +57,9 @@ build is produced by GitHub Actions, not locally.
 
 - All 30 existing sound effects were replaced with remastered versions.
 - Dedicated `plane_hit` and `plane_debris` cues cover aircraft damage and wreck
-  impacts.
-- New **24 s menu theme** and **32 s game theme** replace the old loops.
+  impacts (32 SFX total).
+- New **24 s menu theme** and **32 s game theme** replace the old loops; the
+  APK ships 34 OGG files (32 SFX + 2 music loops).
 - The two theme loops load lazily and at most one stays resident, to protect
   memory on low-RAM devices.
 
@@ -101,6 +102,16 @@ all 882 cases are executed and enforced.
 The rebuild intentionally excludes ads, analytics/Crashlytics, Google Play Games,
 online highscore/rank servers, and the original multiplayer/controller join
 path. See GAME_SPEC §12.
+
+## UI probe (diagnostic)
+
+`files/uiprobe.json` is written atomically by the app for CI and on-device
+debugging. It contains the current `screen`, its interactive `widgets` with
+center/size in **device pixels**, the logical `screen_w`/`screen_h`, and a
+`game` block: `shots_fired`, `score`, `wave`, `planes`, `projectiles`, `tick`,
+`paused`. The emulator smoke test taps the published widget centers and asserts
+`shots_fired` advances after its fire tap; it is not a gameplay network
+service.
 
 ## Building and signing
 

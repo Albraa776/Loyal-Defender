@@ -29,6 +29,8 @@ the MIT license in [LICENSE](LICENSE).
   converts them to OGG Vorbis and removes the WAVs from the packaging copy, so
   the APK ships only `sfx/*.ogg`. Never commit the generated `.ogg` files.
 - v1.1.0 replaces all 30 existing sound effects with remastered versions and adds
+  `plane_hit` and `plane_debris` (32 SFX), plus the two lazy theme loops
+  (`menu_theme_loop`, `game_theme_loop`). All 34 ship as `.ogg` in the APK.
   dedicated `plane_hit` and `plane_debris` cues.
 - The menu and game themes are 24 s and 32 s loops, loaded lazily to limit memory
   use on low-RAM devices.
@@ -38,8 +40,10 @@ the MIT license in [LICENSE](LICENSE).
 
 ## Font — `game/assets/font/joystix.otf`
 
-The UI uses the Joystix arcade-style font. It is included as distributed by its
-original author; consult the font's own distribution terms before reusing it
+The UI uses the Joystix arcade-style font by Raymond Larabie (Typodermic Fonts),
+included as distributed by its original author. Joystix is free for personal and
+commercial use; keep the font's own distribution terms/credit with any reuse.
+The font file is not relicensed by this project's MIT license.
 outside this project.
 
 ## Icon

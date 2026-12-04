@@ -1,8 +1,8 @@
 # Loyal Defender — App Icon
 
 `icon.png` (512×512 RGBA) is the single committed source art for the app icon.
-It is a pixel-art scene emblem committed as a PNG; there is no generated-icon
-script in this repository. CI expands this one file into every Android launcher
+It is a hand-authored pixel-art scene emblem committed as a PNG (not script-drawn).
+CI expands this one file into every Android launcher
 resource (see below). To change the icon, replace `icon.png` and let CI
 regenerate the mipmaps.
 
