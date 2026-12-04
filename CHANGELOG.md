@@ -40,6 +40,13 @@ Version code 4. Updates in place over every earlier build.
 - Corrected the documentation's claims about the game profile, version,
   emulator gating, adaptive-icon generation and parity coverage.
 
+### Known advisory
+
+- Android 16 (API 36) on the CI **16 KB-page emulator** showed an intermittent
+  native SIGSEGV during startup in the audio/initialization path. API 36 stays
+  non-blocking; Android 15 (API 35) and every lower leg pass. Under
+  investigation for v1.1.1.
+
 ## [1.0.2] — 2026-11-30
 
 Fixed the Android 9 launch crash (correct native library name) and shipped the
