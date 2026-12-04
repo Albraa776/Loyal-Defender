@@ -230,11 +230,18 @@ mod tests {
             widgets,
             screen_w: round1(640.0),
             screen_h: round1(360.0),
+            shots_fired: 0,
+            score: 0,
+            wave: 0,
+            planes: 0,
+            projectiles: 0,
+            tick: 0,
+            paused: false,
         };
         let json = serde_json::to_string(&doc).expect("probe document serializes");
         assert_eq!(
             json,
-            r#"{"screen":"welcome","widgets":{"play":{"x":226.5,"y":180.0,"w":46.5,"h":46.5},"settings":{"x":413.5,"y":180.0,"w":46.5,"h":46.5}},"screen_w":640.0,"screen_h":360.0}"#
+            r#"{"screen":"welcome","widgets":{"play":{"x":226.5,"y":180.0,"w":46.5,"h":46.5},"settings":{"x":413.5,"y":180.0,"w":46.5,"h":46.5}},"screen_w":640.0,"screen_h":360.0,"shots_fired":0,"score":0,"wave":0,"planes":0,"projectiles":0,"tick":0,"paused":false}"#
         );
 
         // Round-trip as the smoke script's json.load() would see it.
@@ -253,11 +260,18 @@ mod tests {
             widgets: BTreeMap::new(),
             screen_w: 640.0,
             screen_h: 360.0,
+            shots_fired: 0,
+            score: 0,
+            wave: 0,
+            planes: 0,
+            projectiles: 0,
+            tick: 0,
+            paused: false,
         };
         let json = serde_json::to_string(&doc).unwrap();
         assert_eq!(
             json,
-            r#"{"screen":"playing","widgets":{},"screen_w":640.0,"screen_h":360.0}"#
+            r#"{"screen":"playing","widgets":{},"screen_w":640.0,"screen_h":360.0,"shots_fired":0,"score":0,"wave":0,"planes":0,"projectiles":0,"tick":0,"paused":false}"#
         );
     }
 

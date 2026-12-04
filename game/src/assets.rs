@@ -278,7 +278,7 @@ impl Assets {
 
         let mut tex = HashMap::with_capacity(ART.len());
         for (idx, name) in ART.iter().enumerate() {
-            let mut t = if let Some(img) = terrain_images.get(*name) {
+            let t = if let Some(img) = terrain_images.get(*name) {
                 Texture2D::from_image(img)
             } else {
                 let path = format!("art/{name}");

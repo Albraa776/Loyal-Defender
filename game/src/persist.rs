@@ -229,7 +229,7 @@ pub enum VolumeChannel {
 /// One row of the per-difficulty top-10 table (`HighscoreEntry` in a
 /// persistable shape). All fields are optional on disk; invalid rows are
 /// dropped on load (see [`ScoreRow::is_valid`]).
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct ScoreRow {
     pub name: String,
     pub score: i32,
@@ -260,17 +260,6 @@ impl<'de> Deserialize<'de> for ScoreRow {
             difficulty: wire.difficulty.unwrap_or_default(),
             timestamp_ms: wire.timestamp_ms.unwrap_or(0),
         })
-    }
-}
-
-impl Default for ScoreRow {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            score: 0,
-            difficulty: String::new(),
-            timestamp_ms: 0,
-        }
     }
 }
 
@@ -626,7 +615,7 @@ mod tests {
     fn entry(name: &str, score: i32, difficulty: &str, ts: i64) -> HighscoreEntry {
         HighscoreEntry {
             name: name.to_owned(),
-            score: score,
+            score,
             difficulty: difficulty.to_owned(),
             timestamp_ms: ts,
         }

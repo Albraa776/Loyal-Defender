@@ -972,7 +972,7 @@ impl Fx {
         if midair {
             count = 8; // two extra center shards
         }
-        for i in 0..count {
+        for (i, third) in thirds.iter().enumerate().take(count) {
             if self.wrecks.len() >= 80 {
                 self.wrecks.remove(0);
             }
@@ -981,7 +981,7 @@ impl Fx {
             } else if midair && i == 7 {
                 (0.47, 0.53, 0.0, 0.30)
             } else {
-                thirds[i]
+                *third
             };
             let cx_rel = (u0 + u1) / 2.0;
             let cy_rel = (v0 + v1) / 2.0;
@@ -1400,8 +1400,8 @@ impl Fx {
                 continue;
             }
             let tex = assets.t(p.sprite);
-            let tw = tex.width() as f32;
-            let th = tex.height() as f32;
+            let tw = tex.width();
+            let th = tex.height();
             draw_texture_ex(
                 &tex,
                 p.x - p.dw / 2.0,

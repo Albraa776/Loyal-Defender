@@ -493,6 +493,7 @@ impl Button {
 /// Draw a labeled slider with an explicit `min..=max` range. Same geometry
 /// contract as [`slider_at`]; returns the new value while the pointer drags
 /// inside `hit`. `value_label` is shown right-aligned instead of `N%`.
+#[allow(clippy::too_many_arguments)]
 pub fn slider_at_range(
     assets: &Assets,
     label: &str,
@@ -586,6 +587,7 @@ pub enum StepperChange {
 /// `value` is clamped to `min..=max` for display; the `-` button is drawn
 /// disabled at `min` and `+` at `max`. Returns the requested change; the
 /// caller clamps and persists.
+#[allow(clippy::too_many_arguments)]
 pub fn stepper_at(
     assets: &Assets,
     label: &str,

@@ -376,12 +376,10 @@ impl Audio {
         let stale = self
             .resident
             .filter(|name| Some(*name) != next_name && MUSIC_FILES.contains(name));
-        for name in [drop_name, stale] {
-            if let Some(name) = name {
-                assets.drop_music(name);
-                if self.resident == Some(name) {
-                    self.resident = None;
-                }
+        for name in [drop_name, stale].into_iter().flatten() {
+            assets.drop_music(name);
+            if self.resident == Some(name) {
+                self.resident = None;
             }
         }
 

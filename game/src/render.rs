@@ -624,8 +624,8 @@ pub fn draw_world(
     // stretching when the aspect ratio differs).
     let rect = view.visible_rect();
     let bg = assets.t("background.png");
-    let bw = bg.width() as f32;
-    let bh = bg.height() as f32;
+    let bw = bg.width();
+    let bh = bg.height();
     let cover = (rect.w / bw).max(rect.h / bh);
     let dw = bw * cover;
     let dh = bh * cover;
