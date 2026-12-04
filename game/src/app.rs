@@ -1309,7 +1309,12 @@ impl App {
         self.hover(40, prev.hovered());
         self.hover(41, ok.hovered());
         self.hover(42, next.hovered());
-        if prev.draw(&self.assets) {
+        let prev_clicked = if page == 0 {
+            prev.draw_disabled(&self.assets)
+        } else {
+            prev.draw(&self.assets)
+        };
+        if prev_clicked {
             self.sfx("mouseclick");
             self.screen = Screen::Help(page.saturating_sub(1));
         }
@@ -1317,7 +1322,12 @@ impl App {
             self.sfx("mouseclick");
             self.screen = Screen::Welcome;
         }
-        if next.draw(&self.assets) {
+        let next_clicked = if page >= 4 {
+            next.draw_disabled(&self.assets)
+        } else {
+            next.draw(&self.assets)
+        };
+        if next_clicked {
             self.sfx("mouseclick");
             self.screen = Screen::Help((page + 1).min(4));
         }

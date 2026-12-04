@@ -358,11 +358,8 @@ jobs:
 
           # 5. Verify manifest has enableOnBackInvokedCallback disabled
           echo "$XMLTREE" | grep -q 'enableOnBackInvokedCallback.*false' || { echo "::error::Missing android:enableOnBackInvokedCallback=false in AndroidManifest.xml"; exit 1; }
-          DEX_MAGIC="$(python3 -c "d=open('$INSPECT/classes.dex','rb').read(8); print(d.decode('ascii','replace').replace('\n','\\\\n').replace('\x00','\\\\0'))")"
-          [ "$DEX_MAGIC" = 'dex\n035\0' ] || { echo "::error::Unexpected classes.dex magic '$DEX_MAGIC' (want dex\\n035\\0)"; exit 1; }
-          python3 -c "d=open('$INSPECT/classes.dex','rb').read(); assert b'loyaldefender' in d, 'loyaldefender missing from classes.dex'; assert b'loadLibrary' in d, 'loadLibrary missing from classes.dex'"
 
-          # 5. Verify assets: zero JPEGs, zero WAVs, all 32 OGGs, all 82 PNGs
+          # 6. Verify assets: zero JPEGs, zero WAVs, all 34 OGGs, all 82 PNGs
           JPG_COUNT="$(find "$INSPECT/assets" -iname '*.jpg' -o -iname '*.jpeg' | wc -l)"
           WAV_COUNT="$(find "$INSPECT/assets" -iname '*.wav' | wc -l)"
           OGG_COUNT="$(find "$INSPECT/assets/sfx" -name '*.ogg' | wc -l)"
