@@ -337,12 +337,26 @@ jobs:
             fi
           done
 
-          # 3b. Verify ALL LOAD segments have p_vaddr/p_offset 16KB aligned
-          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+          # 3b. Verify EVERY LOAD segment's p_offset and p_vaddr is aligned to
+          # the ABI page size (16 KB on 64-bit, 4 KB on 32-bit). The previous
+          # awk parsed PhysAddr and rejected valid 16 KB-aligned arm64 libs.
+          for abi in arm64-v8a x86_64 armeabi-v7a x86; do
             SO="$INSPECT/lib/$abi/libloyaldefender.so"
-            if ! "$READELF" -l "$SO" | awk '/^/{seg=$2} /LOAD/{print seg, $2, $4}' | grep -Eq '^[a-z0-9]+ 0x[0-9a-f]+ 0x(1000|2000|3000|4000|5000|6000|7000|8000|9000|a000|b000|c000|d000|e000|f000|10000|11000|12000|13000|14000|15000|16000)$'; then
-              echo "::error::$abi some LOAD segment p_vaddr/p_offset not 16KB aligned"
-              "$READELF" -l "$SO" | head -n 30 | while IFS= read -r l; do echo "::error::$l"; done
+            case "$abi" in
+              arm64-v8a|x86_64) PAGE=16384 ;;
+              *) PAGE=4096 ;;
+            esac
+            BAD_SEG=0
+            while read -r _type off vaddr _rest; do
+              off_dec=$((off))
+              vaddr_dec=$((vaddr))
+              if [ $((off_dec % PAGE)) -ne 0 ] || [ $((vaddr_dec % PAGE)) -ne 0 ]; then
+                echo "::error::$abi LOAD segment not aligned to $PAGE bytes (offset=$off vaddr=$vaddr)"
+                BAD_SEG=1
+              fi
+            done < <("$READELF" -lW "$SO" | awk '$1=="LOAD" {print $1, $2, $3}')
+            if [ "$BAD_SEG" -ne 0 ]; then
+              "$READELF" -lW "$SO" | head -n 30 | while IFS= read -r l; do echo "::error::$l"; done
               exit 1
             fi
           done

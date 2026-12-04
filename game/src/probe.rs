@@ -133,10 +133,21 @@ impl Probe {
         game: GameStateProbe,
     ) {
         let size = (sw.round() as u32, sh.round() as u32);
-        if self.last_screen == Some(screen)
-            && self.last_size == size
-            && self.last_game == Some(game)
-        {
+        // `tick` changes every simulation step; writing the file 25x/second is
+        // pointless flash I/O. Publish when anything the smoke test consumes
+        // changes, and let `tick` ride along with those writes.
+        let game_changed = match self.last_game {
+            None => true,
+            Some(prev) => {
+                prev.shots_fired != game.shots_fired
+                    || prev.score != game.score
+                    || prev.wave != game.wave
+                    || prev.planes != game.planes
+                    || prev.projectiles != game.projectiles
+                    || prev.paused != game.paused
+            }
+        };
+        if self.last_screen == Some(screen) && self.last_size == size && !game_changed {
             return;
         }
         if self.retry_after.is_some_and(|t| Instant::now() < t) {
