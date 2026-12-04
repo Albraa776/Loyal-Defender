@@ -889,9 +889,11 @@ mod tests {
     #[test]
     fn round_trip_through_disk() {
         let dir = unique_dir("roundtrip");
-        let mut save = SaveData::default();
-        save.schema = 999; // forced back to SAVE_SCHEMA_VERSION on write
-        save.name = "ACE".into();
+        let mut save = SaveData {
+            schema: 999, // forced back to SAVE_SCHEMA_VERSION on write
+            name: "ACE".into(),
+            ..Default::default()
+        };
         save.settings.master = 42;
         save.settings.last_difficulty = "Hard".into();
         save.settings.tap_ms = 450;
@@ -921,8 +923,10 @@ mod tests {
     #[test]
     fn save_is_atomic_and_keeps_previous_good_bak() {
         let dir = unique_dir("bak");
-        let mut save = SaveData::default();
-        save.name = "first".into();
+        let mut save = SaveData {
+            name: "first".into(),
+            ..Default::default()
+        };
         save.save_in_dir(&dir);
         assert!(dir.join(SAVE_FILENAME).exists());
         save.name = "second".into();
@@ -940,8 +944,10 @@ mod tests {
     fn corrupt_main_falls_back_to_bak() {
         let dir = unique_dir("corrupt-bak");
         // Write a good document first so a .bak exists, then corrupt main.
-        let mut save = SaveData::default();
-        save.name = "GOOD".into();
+        let mut save = SaveData {
+            name: "GOOD".into(),
+            ..Default::default()
+        };
         save.submit(entry("ACE", 5, "Easy", 1));
         save.save_in_dir(&dir);
         save.name = "SECOND".into();
