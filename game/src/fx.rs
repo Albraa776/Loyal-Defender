@@ -839,7 +839,7 @@ impl Fx {
 
     /// Damage smoke trailing a wounded hull; severity 1 = thin, 2 = heavy + flame.
     pub fn damage_smoke(&mut self, x: f32, y: f32, scale: f32, severity: i32) {
-        if !self.enabled {
+        if !self.enabled || self.particles.len() > MAX_PARTICLES - 60 {
             return;
         }
         let count = if severity >= 2 { 6 } else { 2 };
@@ -902,7 +902,7 @@ impl Fx {
     /// Engine exhaust puff at a propeller/nose, drifting behind `dir`
     /// (+1 right, -1 left).
     pub fn engine_puff(&mut self, x: f32, y: f32, scale: f32, dir: f32) {
-        if !self.enabled {
+        if !self.enabled || self.particles.len() > MAX_PARTICLES - 60 {
             return;
         }
         let back = -dir;
@@ -953,42 +953,38 @@ impl Fx {
             return;
         }
         let sprite = plane_wreck_sprite(kind);
-        // Fixed-wing ~96x34, choppers a touch taller; debris size is approximate.
-        let base_w = 96.0;
-        let base_h = 34.0;
+        // Approximate sprite boxes per family; source cuts use the real texture
+        // at draw time, these only set the displayed chunk size.
+        let (base_w, base_h) = match kind {
+            PlaneKind::Supply => (72.0, 48.0),
+            PlaneKind::RocketChopper | PlaneKind::BulletChopper => (80.0, 48.0),
+            PlaneKind::Paradropper => (72.0, 40.0),
+            _ => (96.0, 34.0),
+        };
         let drift = if facing { 34.0 } else { -34.0 };
         let life_lo = if midair { 1.6 } else { 1.0 };
         let life_hi = if midair { 2.8 } else { 1.9 };
-        // Sprite thirds, cut into falling chunks.
-        let thirds: [(f32, f32, f32, f32); 6] = [
+        // Sprite thirds plus two extra center shards used by midair wrecks.
+        let thirds: [(f32, f32, f32, f32); 8] = [
             (0.0, 1.0 / 3.0, 0.0, 1.0),       // left third
             (1.0 / 3.0, 2.0 / 3.0, 0.0, 0.5), // center top
             (1.0 / 3.0, 2.0 / 3.0, 0.5, 1.0), // center bottom
             (2.0 / 3.0, 1.0, 0.0, 1.0),       // right third
             (0.0, 0.10, 0.0, 1.0),            // nose sliver
             (0.90, 1.0, 0.0, 1.0),            // tail sliver
+            (0.44, 0.56, 0.15, 0.85),         // center shard (midair)
+            (0.47, 0.53, 0.0, 0.30),          // cockpit shard (midair)
         ];
-        let mut count = thirds.len();
-        if midair {
-            count = 8; // two extra center shards
-        }
-        for (i, third) in thirds.iter().enumerate().take(count) {
-            if self.wrecks.len() >= 80 {
-                self.wrecks.remove(0);
-            }
-            let (u0, u1, v0, v1) = if midair && i == 6 {
-                (0.44, 0.56, 0.15, 0.85)
-            } else if midair && i == 7 {
-                (0.47, 0.53, 0.0, 0.30)
-            } else {
-                *third
-            };
+        let count = if midair { 8 } else { 6 };
+        for third in thirds.iter().take(count) {
+            let (u0, u1, v0, v1) = *third;
             let cx_rel = (u0 + u1) / 2.0;
             let cy_rel = (v0 + v1) / 2.0;
             let dx = cx_rel - 0.5;
             let dy = cy_rel - 0.5;
             let len = (dx * dx + dy * dy).sqrt().max(0.1);
             let outward = 44.0 + self.rng.range(0.0, 70.0);
+            let life = self.rng.range(life_lo, life_hi);
             Self::push_wreck(
                 &mut self.wrecks,
                 WreckPart {
@@ -999,8 +995,8 @@ impl Fx {
                         + self.rng.range(-10.0, 10.0),
                     rot: self.rng.f32() * std::f32::consts::TAU,
                     spin: self.rng.range(-7.0, 7.0),
-                    life: self.rng.range(life_lo, life_hi),
-                    max_life: life_hi,
+                    life,
+                    max_life: life,
                     sprite,
                     u0,
                     v0,

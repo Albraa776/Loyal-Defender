@@ -246,8 +246,10 @@ fn section6_fire_every_press_without_waiting_for_the_previous_rocket() {
     );
     // Wave-scaled volley: wave 6 adds one queued rocket after the press.
     st.wave.wave = 6;
-    st.projectiles.clear();
-    let before = st.projectiles.len();
+    let fired_before = evs
+        .iter()
+        .filter(|e| matches!(e, Event::RocketFired { .. }))
+        .count();
     st.tick(
         &[Input::TapFire {
             x: gx + 50.0,
@@ -255,14 +257,18 @@ fn section6_fire_every_press_without_waiting_for_the_previous_rocket() {
         }],
         &mut evs,
     );
-    let after_press = st.projectiles.len();
-    assert!(after_press > before, "volley starts on the press");
-    for _ in 0..8 {
+    for _ in 0..12 {
         st.tick(&[], &mut evs);
     }
+    // Count launch events rather than live projectiles: a rocket may already
+    // have left the screen by the time the queued volley rocket appears.
+    let fired_after = evs
+        .iter()
+        .filter(|e| matches!(e, Event::RocketFired { .. }))
+        .count();
     assert!(
-        st.projectiles.len() > after_press,
-        "second volley rocket launches shortly after"
+        fired_after >= fired_before + 2,
+        "wave 6 volley launches two rockets (fired {fired_before} -> {fired_after})"
     );
 }
 
@@ -1221,6 +1227,9 @@ fn p1_supply_plane_crate_drops_only_when_destroyed_midair() {
         supply: true,
     };
     st.spawn_plane(&spawn, &mut evs);
+    // This test is about crate-drop-on-destruction, not durability: leave one
+    // hull point so a single rocket still produces the fireball/crate.
+    st.planes.last_mut().unwrap().hit_points = 1;
     st.tick(
         &[Input::TapFire {
             x: gx,
