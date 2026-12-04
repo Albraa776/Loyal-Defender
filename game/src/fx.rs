@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 
 use macroquad::prelude::*;
 
-use loyal_defender_core::ExplosionKind;
+use loyal_defender_core::{ExplosionKind, PlaneKind};
 
 use crate::assets::Assets;
 use crate::theme;
@@ -61,9 +61,9 @@ struct Particle {
     kind: PKind,
 }
 
-impl Particle {
-    fn tex(&self) -> &'static str {
-        match self.kind {
+impl PKind {
+    fn tex(self) -> &'static str {
+        match self {
             PKind::Glow => "fx_glow.png",
             PKind::Smoke => "fx_smoke.png",
             PKind::Spark => "fx_spark.png",
@@ -81,6 +81,41 @@ struct Decal {
     scale: f32,
     rot: f32,
     age: f32,
+}
+
+/// One falling chunk of a downed aircraft, cut from its sprite.
+pub struct WreckPart {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub rot: f32,
+    pub spin: f32,
+    pub life: f32,
+    pub max_life: f32,
+    /// Source sprite file.
+    pub sprite: &'static str,
+    /// Source rect as fractions (0..1) of the sprite texture.
+    pub u0: f32,
+    pub v0: f32,
+    pub u1: f32,
+    pub v1: f32,
+    /// Dest size in world pixels.
+    pub dw: f32,
+    pub dh: f32,
+}
+
+/// PlaneKind -> representative sprite used for wreckage cuts.
+fn plane_wreck_sprite(kind: PlaneKind) -> &'static str {
+    match kind {
+        PlaneKind::Bomber => "bomberplane.png",
+        PlaneKind::NapalmBomber => "napalmbomber.png",
+        PlaneKind::ClusterBomber => "clusterbomber.png",
+        PlaneKind::Paradropper => "paradropper.png",
+        PlaneKind::RocketChopper => "rocketchopper1.png",
+        PlaneKind::BulletChopper => "bulletchopper1.png",
+        PlaneKind::Supply => "supplyplane.png",
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,13 +156,15 @@ const MAX_PARTICLES: usize = 1000;
 const MAX_DECALS: usize = 64;
 
 pub struct Fx {
-    particles: Vec<Particle>,
+    particles: VecDeque<Particle>,
     decals: VecDeque<Decal>,
     pub banners: Vec<Banner>,
     /// App-side floating labels (crate pickups etc.): text, x, y, age.
     labels: Vec<(String, f32, f32, f32)>,
     fallout: Vec<FalloutEmitter>,
     clouds: Vec<Cloud>,
+    /// Falling wreckage from downed aircraft (cap 80).
+    wrecks: Vec<WreckPart>,
     shake_amp: f32,
     shake_phase: f32,
     pub flash: f32,
@@ -155,12 +192,13 @@ impl Fx {
             }
         }
         Self {
-            particles: Vec::new(),
+            particles: VecDeque::new(),
             decals: VecDeque::new(),
             banners: Vec::new(),
             labels: Vec::new(),
             fallout: Vec::new(),
             clouds,
+            wrecks: Vec::new(),
             shake_amp: 0.0,
             shake_phase: 0.0,
             flash: 0.0,
@@ -744,6 +782,244 @@ impl Fx {
         );
     }
 
+    /// Hit spark/flash/metal puff for a non-fatal aircraft hit.
+    pub fn plane_hit(&mut self, x: f32, y: f32, scale: f32) {
+        if !self.enabled {
+            return;
+        }
+        // White-hot flash.
+        Self::push(
+            &mut self.particles,
+            Particle {
+                x,
+                y,
+                vx: 0.0,
+                vy: 0.0,
+                gravity: 0.0,
+                drag: 0.0,
+                life: 0.12,
+                max_life: 0.12,
+                size0: 14.0 * scale,
+                size1: 34.0 * scale,
+                rot: 0.0,
+                spin: 0.0,
+                col0: Color::new(1.0, 1.0, 1.0, 0.95),
+                col1: Color::new(1.0, 1.0, 0.75, 0.0),
+                kind: PKind::Flash,
+            },
+        );
+        // Metal sparks.
+        for _ in 0..8 {
+            let a = self.rng.f32() * std::f32::consts::TAU;
+            let speed = self.rng.range(60.0, 180.0) * scale;
+            Self::push(
+                &mut self.particles,
+                Particle {
+                    x,
+                    y,
+                    vx: a.cos() * speed,
+                    vy: a.sin() * speed,
+                    gravity: 260.0,
+                    drag: 0.5,
+                    life: self.rng.range(0.25, 0.55),
+                    max_life: 0.55,
+                    size0: self.rng.range(4.0, 8.0) * scale,
+                    size1: 1.5,
+                    rot: 0.0,
+                    spin: self.rng.range(-8.0, 8.0),
+                    col0: Color::new(0.88, 0.82, 0.72, 0.95),
+                    col1: Color::new(0.42, 0.38, 0.34, 0.0),
+                    kind: PKind::Spark,
+                },
+            );
+        }
+        // Thin damage smoke from the hull.
+        self.damage_smoke(x, y, scale, 1);
+    }
+
+    /// Damage smoke trailing a wounded hull; severity 1 = thin, 2 = heavy + flame.
+    pub fn damage_smoke(&mut self, x: f32, y: f32, scale: f32, severity: i32) {
+        if !self.enabled {
+            return;
+        }
+        let count = if severity >= 2 { 6 } else { 2 };
+        for _ in 0..count {
+            let a = self.rng.f32() * std::f32::consts::TAU;
+            let speed = self.rng.range(8.0, 34.0) * scale;
+            let life = self.rng.range(0.8, 1.8);
+            Self::push(
+                &mut self.particles,
+                Particle {
+                    x: x + self.rng.range(-6.0, 6.0) * scale,
+                    y: y + self.rng.range(-4.0, 4.0) * scale,
+                    vx: a.cos() * speed,
+                    vy: self.rng.range(-26.0, -8.0),
+                    gravity: -14.0,
+                    drag: 1.0,
+                    life,
+                    max_life: life,
+                    size0: self.rng.range(10.0, 18.0) * scale,
+                    size1: self.rng.range(26.0, 42.0) * scale,
+                    rot: self.rng.f32() * std::f32::consts::TAU,
+                    spin: self.rng.range(-0.8, 0.8),
+                    col0: Color::new(theme::SMOKE.r, theme::SMOKE.g, theme::SMOKE.b, 0.5),
+                    col1: Color::new(
+                        theme::SMOKE.r * 0.5,
+                        theme::SMOKE.g * 0.5,
+                        theme::SMOKE.b * 0.5,
+                        0.0,
+                    ),
+                    kind: PKind::Smoke,
+                },
+            );
+        }
+        if severity >= 2 {
+            for _ in 0..3 {
+                Self::push(
+                    &mut self.particles,
+                    Particle {
+                        x: x + self.rng.range(-5.0, 5.0) * scale,
+                        y: y + self.rng.range(-3.0, 3.0) * scale,
+                        vx: self.rng.range(-12.0, 12.0),
+                        vy: self.rng.range(-38.0, -12.0),
+                        gravity: -22.0,
+                        drag: 1.2,
+                        life: self.rng.range(0.3, 0.6),
+                        max_life: 0.6,
+                        size0: self.rng.range(8.0, 14.0) * scale,
+                        size1: 2.0,
+                        rot: 0.0,
+                        spin: 0.0,
+                        col0: theme::FIRE_HOT,
+                        col1: Color::new(0.8, 0.25, 0.06, 0.0),
+                        kind: PKind::Glow,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Engine exhaust puff at a propeller/nose, drifting behind `dir`
+    /// (+1 right, -1 left).
+    pub fn engine_puff(&mut self, x: f32, y: f32, scale: f32, dir: f32) {
+        if !self.enabled {
+            return;
+        }
+        let back = -dir;
+        Self::push(
+            &mut self.particles,
+            Particle {
+                x: x + self.rng.range(-3.0, 3.0) * scale,
+                y: y + self.rng.range(-4.0, 4.0) * scale,
+                vx: back * self.rng.range(6.0, 16.0) * scale,
+                vy: self.rng.range(-6.0, 2.0),
+                gravity: -8.0,
+                drag: 1.0,
+                life: self.rng.range(0.35, 0.7),
+                max_life: 0.7,
+                size0: self.rng.range(8.0, 14.0) * scale,
+                size1: self.rng.range(16.0, 26.0) * scale,
+                rot: 0.0,
+                spin: self.rng.range(-0.4, 0.4),
+                col0: Color::new(
+                    theme::ENGINE_EXHAUST.r,
+                    theme::ENGINE_EXHAUST.g,
+                    theme::ENGINE_EXHAUST.b,
+                    0.45,
+                ),
+                col1: Color::new(
+                    theme::ENGINE_EXHAUST.r,
+                    theme::ENGINE_EXHAUST.g,
+                    theme::ENGINE_EXHAUST.b,
+                    0.0,
+                ),
+                kind: PKind::Smoke,
+            },
+        );
+    }
+
+    /// Spawn 5-8 wreckage chunks cut from the plane's sprite thirds.
+    /// `midair` crashes throw bigger, longer-lived fragments.
+    pub fn plane_wreck(
+        &mut self,
+        kind: PlaneKind,
+        x: f32,
+        y: f32,
+        facing: bool,
+        scale: f32,
+        midair: bool,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let sprite = plane_wreck_sprite(kind);
+        // Fixed-wing ~96x34, choppers a touch taller; debris size is approximate.
+        let base_w = 96.0;
+        let base_h = 34.0;
+        let drift = if facing { 34.0 } else { -34.0 };
+        let life_lo = if midair { 1.6 } else { 1.0 };
+        let life_hi = if midair { 2.8 } else { 1.9 };
+        // Sprite thirds, cut into falling chunks.
+        let thirds: [(f32, f32, f32, f32); 6] = [
+            (0.0, 1.0 / 3.0, 0.0, 1.0),       // left third
+            (1.0 / 3.0, 2.0 / 3.0, 0.0, 0.5), // center top
+            (1.0 / 3.0, 2.0 / 3.0, 0.5, 1.0), // center bottom
+            (2.0 / 3.0, 1.0, 0.0, 1.0),       // right third
+            (0.0, 0.10, 0.0, 1.0),            // nose sliver
+            (0.90, 1.0, 0.0, 1.0),            // tail sliver
+        ];
+        let mut count = thirds.len();
+        if midair {
+            count = 8; // two extra center shards
+        }
+        for i in 0..count {
+            if self.wrecks.len() >= 80 {
+                self.wrecks.remove(0);
+            }
+            let (u0, u1, v0, v1) = if midair && i == 6 {
+                (0.44, 0.56, 0.15, 0.85)
+            } else if midair && i == 7 {
+                (0.47, 0.53, 0.0, 0.30)
+            } else {
+                thirds[i]
+            };
+            let cx_rel = (u0 + u1) / 2.0;
+            let cy_rel = (v0 + v1) / 2.0;
+            let dx = cx_rel - 0.5;
+            let dy = cy_rel - 0.5;
+            let len = (dx * dx + dy * dy).sqrt().max(0.1);
+            let outward = 44.0 + self.rng.range(0.0, 70.0);
+            Self::push_wreck(
+                &mut self.wrecks,
+                WreckPart {
+                    x,
+                    y,
+                    vx: dx / len * outward + drift + self.rng.range(-16.0, 16.0),
+                    vy: dy / len * outward - self.rng.range(8.0, 36.0)
+                        + self.rng.range(-10.0, 10.0),
+                    rot: self.rng.f32() * std::f32::consts::TAU,
+                    spin: self.rng.range(-7.0, 7.0),
+                    life: self.rng.range(life_lo, life_hi),
+                    max_life: life_hi,
+                    sprite,
+                    u0,
+                    v0,
+                    u1,
+                    v1,
+                    dw: (u1 - u0) * base_w * scale,
+                    dh: (v1 - v0) * base_h * scale,
+                },
+            );
+        }
+    }
+
+    fn push_wreck(wrecks: &mut Vec<WreckPart>, p: WreckPart) {
+        if wrecks.len() >= 80 {
+            wrecks.remove(0);
+        }
+        wrecks.push(p);
+    }
+
     /// Nuke detonation: white flash + expanding rings + mushroom smoke column
     /// (the column then emits via the fallout emitter over ~2.5 s).
     pub fn nuke_detonation(&mut self, x: f32, y: f32, radius: f32, phase2: bool) {
@@ -934,6 +1210,10 @@ impl Fx {
     }
 
     fn decal(&mut self, x: f32, y: f32, scale: f32) {
+        // No scorch on sky/air: only stamp decals in the bottom ~55% (terrain).
+        if y < self.world_h * 0.45 {
+            return;
+        }
         self.decals.push_back(Decal {
             x,
             y,
@@ -990,6 +1270,18 @@ impl Fx {
                 c.y = self.rng.range(10.0, self.world_h * 0.45);
             }
         }
+        // Falling wreckage: physics, fade, remove.
+        for p in &mut self.wrecks {
+            p.life -= dt;
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+            p.vy += 420.0 * dt;
+            let damp = (1.0 - 0.45 * dt).max(0.0);
+            p.vx *= damp;
+            p.vy *= damp;
+            p.rot += p.spin * dt;
+        }
+        self.wrecks.retain(|p| p.life > 0.0);
         self.flash -= self.flash * 3.4 * dt + 0.01 * dt;
         if self.flash < 0.005 {
             self.flash = 0.0;
@@ -1000,12 +1292,12 @@ impl Fx {
         }
     }
 
-    fn push(particles: &mut Vec<Particle>, p: Particle) {
+    fn push(particles: &mut VecDeque<Particle>, p: Particle) {
         if particles.len() >= MAX_PARTICLES {
-            // Replace the oldest particle.
-            particles.remove(0);
+            // Drop the oldest particle (O(1) on VecDeque).
+            particles.pop_front();
         }
-        particles.push(p);
+        particles.push_back(p);
     }
 
     /// Parallax clouds — draw behind aircraft, after the background.
@@ -1049,35 +1341,81 @@ impl Fx {
     }
 
     /// Particles — above entities, below HUD.
+    /// Drawn in 6 passes (one per PKind) so the texture is fetched once per
+    /// pass instead of once per particle.
     pub fn draw_particles(&self, assets: &Assets) {
-        for p in &self.particles {
-            let t = 1.0 - (p.life / p.max_life).clamp(0.0, 1.0);
-            let size = p.size0 + (p.size1 - p.size0) * t;
-            // Smoke fades on an eased curve so it thins out smoothly instead of
-            // hanging around as a translucent wall (hard ceiling: 2 s life).
-            let fade = if matches!(p.kind, PKind::Smoke) {
-                (1.0 - t).powf(1.7)
-            } else {
-                1.0
-            };
-            let col = Color::new(
-                p.col0.r + (p.col1.r - p.col0.r) * t,
-                p.col0.g + (p.col1.g - p.col0.g) * t,
-                p.col0.b + (p.col1.b - p.col0.b) * t,
-                (p.col0.a + (p.col1.a - p.col0.a) * t) * fade,
-            );
-            if col.a <= 0.003 || size <= 0.2 {
+        const KINDS: [PKind; 6] = [
+            PKind::Glow,
+            PKind::Smoke,
+            PKind::Spark,
+            PKind::Ring,
+            PKind::Flash,
+            PKind::Muzzle,
+        ];
+        for kind in KINDS {
+            let tex = assets.t(kind.tex());
+            for p in &self.particles {
+                if p.kind != kind {
+                    continue;
+                }
+                let t = 1.0 - (p.life / p.max_life).clamp(0.0, 1.0);
+                let size = p.size0 + (p.size1 - p.size0) * t;
+                // Smoke fades on an eased curve so it thins out smoothly instead of
+                // hanging around as a translucent wall (hard ceiling: 2 s life).
+                let fade = if matches!(p.kind, PKind::Smoke) {
+                    (1.0 - t).powf(1.7)
+                } else {
+                    1.0
+                };
+                let col = Color::new(
+                    p.col0.r + (p.col1.r - p.col0.r) * t,
+                    p.col0.g + (p.col1.g - p.col0.g) * t,
+                    p.col0.b + (p.col1.b - p.col0.b) * t,
+                    (p.col0.a + (p.col1.a - p.col0.a) * t) * fade,
+                );
+                if col.a <= 0.003 || size <= 0.2 {
+                    continue;
+                }
+                draw_texture_ex(
+                    &tex,
+                    p.x - size / 2.0,
+                    p.y - size / 2.0,
+                    col,
+                    DrawTextureParams {
+                        dest_size: Some(vec2(size, size)),
+                        rotation: p.rot,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+
+    /// Falling wreckage — drawn at the entity layer, above terrain/decals and
+    /// below particles. Call from within the world camera.
+    pub fn draw_wreck_parts(&self, assets: &Assets) {
+        for p in &self.wrecks {
+            let alpha = (p.life / p.max_life).clamp(0.0, 1.0);
+            if alpha <= 0.005 {
                 continue;
             }
-            let tex = assets.t(p.tex());
+            let tex = assets.t(p.sprite);
+            let tw = tex.width() as f32;
+            let th = tex.height() as f32;
             draw_texture_ex(
                 &tex,
-                p.x - size / 2.0,
-                p.y - size / 2.0,
-                col,
+                p.x - p.dw / 2.0,
+                p.y - p.dh / 2.0,
+                Color::new(1.0, 1.0, 1.0, alpha),
                 DrawTextureParams {
-                    dest_size: Some(vec2(size, size)),
+                    dest_size: Some(vec2(p.dw, p.dh)),
                     rotation: p.rot,
+                    source: Some(Rect::new(
+                        p.u0 * tw,
+                        p.v0 * th,
+                        (p.u1 - p.u0) * tw,
+                        (p.v1 - p.v0) * th,
+                    )),
                     ..Default::default()
                 },
             );

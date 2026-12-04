@@ -90,14 +90,20 @@ pub struct SettingsSlider {
     pub font: u16,
 }
 
-/// Full settings-screen geometry: panel, three slider rows, PARTICLES toggle
-/// and the bottom-right Back button.
+/// Full settings-screen geometry.
 ///
-/// Every value is derived from the panel interior below the title and above
-/// the bottom-anchored toggle row, so the rows compress/grow with the screen
-/// instead of drifting into each other on short viewports. The toggle is
-/// bottom-anchored and its clickable rect is symmetric around the drawn box,
-/// keeping a clear gap from the last slider's drag band at every height.
+/// Six uniform slots stack inside the panel below the title:
+/// 1. MASTER VOLUME slider
+/// 2. MUSIC VOLUME slider
+/// 3. SFX VOLUME slider
+/// 4. PARTICLES toggle (hit rect spans the whole label)
+/// 5. TAP TIME slider (150..=700 ms; see [`TAP_TIME_MIN`]/[`TAP_TIME_MAX`])
+/// 6. PARTICLE DENSITY stepper (0..=4; see [`PARTICLE_DENSITY_MIN`]/[`PARTICLE_DENSITY_MAX`])
+///
+/// then the bottom-right Back button. Every value is derived from the panel
+/// interior, so rows compress/grow with the screen and never overlap or drift
+/// off-screen at 320x240, 480x320, 640x336 or any larger viewport. Existing
+/// widgets keep their fields/names; the two new rows are purely additive.
 pub struct SettingsLayout {
     pub panel: Rect,
     /// Panel-local scale factor (`su`) used by labels.
@@ -108,84 +114,165 @@ pub struct SettingsLayout {
     pub sliders: [SettingsSlider; 3],
     /// PARTICLES checkbox box as drawn.
     pub toggle_box: Rect,
-    /// PARTICLES tap/drag-free click rect. Symmetric around `toggle_box`, so
-    /// its center equals the box center, and disjoint from every slider `hit`.
+    /// PARTICLES clickable rect: disjoint from sliders and spans the drawn
+    /// checkbox plus the whole label to its right. Centered vertically with
+    /// the checkbox; `toggle_box` is unchanged.
     pub toggle_hit: Rect,
     pub toggle_font: u16,
+    /// TAP TIME slider row (150..=700 ms), directly below PARTICLES.
+    pub tap_slider: SettingsSlider,
+    /// PARTICLE DENSITY stepper row (0..=4), directly below TAP TIME.
+    pub particle_stepper: ParticleStepper,
     pub back: ui::Button,
 }
+
+/// One discrete stepper row: a label plus `-` / `+` buttons around a value.
+/// Geometry produced by [`settings_layout`]; drawn by `ui::stepper_at`.
+pub struct ParticleStepper {
+    /// Top of the label cell (text baseline is `label_y + font`).
+    pub label_y: f32,
+    /// Left edge of the label.
+    pub label_x: f32,
+    pub font: u16,
+    /// Inclusive lower bound (0).
+    pub min: u8,
+    /// Inclusive upper bound (4).
+    pub max: u8,
+    /// `-` (decrease) button rect.
+    pub minus: Rect,
+    /// `+` (increase) button rect.
+    pub plus: Rect,
+    /// Center point for the current-value text between the buttons.
+    pub value_center: (f32, f32),
+}
+
+/// TAP TIME slider minimum (ms).
+pub const TAP_TIME_MIN: u32 = 150;
+/// TAP TIME slider maximum (ms).
+pub const TAP_TIME_MAX: u32 = 700;
+/// PARTICLE DENSITY stepper minimum.
+pub const PARTICLE_DENSITY_MIN: u8 = 0;
+/// PARTICLE DENSITY stepper maximum.
+pub const PARTICLE_DENSITY_MAX: u8 = 4;
+/// Settings slot count (3 volume + toggle + tap + density).
+const SETTINGS_SLOTS: usize = 6;
+/// Slot index of the PARTICLES toggle.
+const SLOT_PARTICLES_TOGGLE: usize = 3;
+/// Slot index of the TAP TIME slider.
+const SLOT_TAP_TIME: usize = 4;
+/// Slot index of the PARTICLE DENSITY stepper.
+const SLOT_PARTICLE_DENSITY: usize = 5;
+/// Base panel height the `su` scale is computed against.
+const SETTINGS_PANEL_BASE_H: f32 = 424.0;
 
 /// Pure settings layout for the given logical screen size.
 pub fn settings_layout(sw: f32, sh: f32) -> SettingsLayout {
     let u = ui::ui_scale_for(sw, sh);
-    let panel_w = (500.0 * u).min(sw * 0.84);
-    let panel_h = (290.0 * u).min(sh * 0.84);
-    let su = (panel_h / 290.0).min(panel_w / 500.0);
-    let panel = Rect::new((sw - panel_w) / 2.0, (sh - panel_h) / 2.0, panel_w, panel_h);
+    let btn_s = (56.0 * u).min(sh * 0.16);
+    let back_pad = btn_s * 0.72;
+    let back_cx = sw - back_pad;
+    let back_cy = sh - back_pad;
+
+    // Back button (bottom-right), with the same padding `Button::rect` uses,
+    // so we can keep the panel clear of its clickable area.
+    let back_btn_pad = (btn_s * 0.16).max(5.0);
+    let margin = (8.0 * u).max(6.0);
+
+    // Panel: scaled, never wider than 84% of the screen, always clear of the
+    // Back button's padded hit rect, always inside the viewport.
+    let panel_w = (500.0 * u)
+        .min(sw * 0.84)
+        .min(sw - 2.44 * btn_s - 2.0 * back_btn_pad - 4.0)
+        .max(80.0);
+    let panel_h = (SETTINGS_PANEL_BASE_H * u)
+        .min(sh * 0.92)
+        .min(sh - 2.0 * margin)
+        .max(80.0);
+    let panel_x = ((sw - panel_w) / 2.0).clamp(margin, (sw - margin - panel_w).max(margin));
+    let panel_y = ((sh - panel_h) / 2.0).clamp(margin, (sh - margin - panel_h).max(margin));
+    let panel = Rect::new(panel_x, panel_y, panel_w, panel_h);
+
+    let su = (panel_w / 500.0).min(panel_h / SETTINGS_PANEL_BASE_H);
     let row_x = panel.x + 34.0 * su;
     let slider_w = panel_w - 68.0 * su;
     let label_font = (13.0 * su).max(9.0) as u16;
     let toggle_font = label_font;
-    let track_h = (10.0 * u).max(6.0);
+    let track_h = (10.0 * u).max(5.0);
 
-    // Toggle row is anchored to the panel bottom. Its clickable rect is
-    // symmetric around the box (same center) and spans the label's first
-    // characters horizontally, so the label stays easy to tap without the
-    // huge fixed 260*scale hit box that used to reach into the sliders.
+    // Uniform slot pitch inside the panel below the title.
+    let content_top = panel.y + 50.0 * su;
+    let content_bottom = panel.y + panel_h - 10.0 * su;
+    let pitch = ((content_bottom - content_top) / SETTINGS_SLOTS as f32).max(0.0);
+
+    let slot_top = |i: usize| content_top + pitch * i as f32;
+
+    let slider_slot = |i: usize| {
+        let label_y = slot_top(i);
+        let track_y = label_y + label_font as f32 + 5.0 * u;
+        SettingsSlider {
+            label_y,
+            track: Rect::new(row_x, track_y, slider_w, track_h),
+            hit: Rect::new(row_x - 14.0, track_y - 4.0, slider_w + 28.0, track_h + 8.0),
+            font: label_font,
+        }
+    };
+
+    let sliders = [slider_slot(0), slider_slot(1), slider_slot(2)];
+
+    // Slot 3: PARTICLES toggle. Box at left; clickable rect spans the whole
+    // label ("PARTICLES") to its right plus padding, clamped inside the panel.
     let toggle_side = ui::toggle_box_size(toggle_font);
-    let toggle_pad_x = (26.0 * su).max(12.0);
-    let toggle_pad_y = (16.0 * su).max(8.0);
-    let toggle_hit_w = toggle_side + toggle_pad_x * 2.0;
-    let toggle_hit_h = toggle_side + toggle_pad_y * 2.0;
-    let bottom_margin = (8.0 * su).max(4.0);
+    let toggle_cy = slot_top(SLOT_PARTICLES_TOGGLE) + pitch / 2.0;
     let toggle_cx = row_x + toggle_side / 2.0;
-    let toggle_cy = panel.y + panel_h - bottom_margin - toggle_hit_h / 2.0;
     let toggle_box = Rect::new(
         toggle_cx - toggle_side / 2.0,
         toggle_cy - toggle_side / 2.0,
         toggle_side,
         toggle_side,
     );
+    let label_x = toggle_box.x + toggle_box.w + 10.0;
+    let label_w = approx_text_width("PARTICLES", toggle_font);
+    let hit_pad_x = (8.0 * su).max(8.0);
+    let hit_pad_y = (8.0 * su).max(8.0);
+    let hit_right = (label_x + label_w)
+        .max(toggle_box.x + toggle_box.w)
+        .min(panel.x + panel.w - 4.0);
     let toggle_hit = Rect::new(
-        toggle_cx - toggle_hit_w / 2.0,
-        toggle_cy - toggle_hit_h / 2.0,
-        toggle_hit_w,
-        toggle_hit_h,
+        toggle_box.x - hit_pad_x,
+        toggle_cy - (toggle_side + 2.0 * hit_pad_y) / 2.0,
+        hit_right - (toggle_box.x - hit_pad_x),
+        toggle_side + 2.0 * hit_pad_y,
     );
 
-    // Slider rows fill the space between the title and the toggle row. The
-    // pitch comes from the actual panel interior, so it can never be smaller
-    // than the drag bands it has to separate; the per-row vertical padding is
-    // then capped so adjacent hit rects keep a real gap.
-    let sliders_top = panel.y + 52.0 * su;
-    let gap_above_toggle = (12.0 * su).max(6.0);
-    let sliders_bottom = toggle_hit.y - gap_above_toggle;
-    let pitch = ((sliders_bottom - sliders_top) / 3.0).max(0.0);
-    let row_gap = (6.0 * su).max(3.0);
-    let hit_pad_y = ((pitch - track_h - row_gap) / 2.0).clamp(0.0, 20.0);
-    let sliders = std::array::from_fn(|i| {
-        let label_y = sliders_top + pitch * i as f32;
-        let track_y = label_y + label_font as f32 + 8.0 * u;
-        SettingsSlider {
-            label_y,
-            track: Rect::new(row_x, track_y, slider_w, track_h),
-            hit: Rect::new(
-                row_x - 14.0,
-                track_y - hit_pad_y,
-                slider_w + 28.0,
-                track_h + hit_pad_y * 2.0,
-            ),
-            font: label_font,
-        }
-    });
+    // Slot 4: TAP TIME slider.
+    let tap_slider = slider_slot(SLOT_TAP_TIME);
 
-    let btn_s = (56.0 * u).min(sh * 0.16);
-    let back = ui::Button::new(
-        "button_prev.png",
-        sw - btn_s * 0.72,
-        sh - btn_s * 0.72,
-        btn_s,
-    );
+    // Slot 5: PARTICLE DENSITY stepper, right-aligned block of `- value +`.
+    let stepper_font = label_font;
+    let step_btn = (toggle_side.max(18.0)).min(pitch * 0.55);
+    let value_w = (stepper_font as f32 * 3.0).max(28.0);
+    let step_gap = 4.0;
+    let block_w = step_btn * 2.0 + value_w + step_gap * 2.0;
+    let block_right = panel.x + panel_w - 34.0 * su;
+    let block_left = (block_right - block_w).max(row_x);
+    let stepper_cy = slot_top(SLOT_PARTICLE_DENSITY) + pitch / 2.0;
+    let particle_stepper = ParticleStepper {
+        label_y: slot_top(SLOT_PARTICLE_DENSITY),
+        label_x: row_x,
+        font: stepper_font,
+        min: PARTICLE_DENSITY_MIN,
+        max: PARTICLE_DENSITY_MAX,
+        minus: Rect::new(block_left, stepper_cy - step_btn / 2.0, step_btn, step_btn),
+        plus: Rect::new(
+            block_left + step_btn + value_w + step_gap * 2.0,
+            stepper_cy - step_btn / 2.0,
+            step_btn,
+            step_btn,
+        ),
+        value_center: (block_left + step_btn + step_gap + value_w / 2.0, stepper_cy),
+    };
+
+    let back = ui::Button::new("button_prev.png", back_cx, back_cy, btn_s);
     SettingsLayout {
         panel,
         su,
@@ -195,6 +282,75 @@ pub fn settings_layout(sw: f32, sh: f32) -> SettingsLayout {
         toggle_box,
         toggle_hit,
         toggle_font,
+        tap_slider,
+        particle_stepper,
+        back,
+    }
+}
+
+/// Conservative rendered-width estimate for layout-only label sizing
+/// (layout has no font handle; hit rects are generous, never tight).
+fn approx_text_width(text: &str, font_size: u16) -> f32 {
+    text.chars().count() as f32 * font_size as f32 * 0.7
+}
+
+/// Maximum rows drawn on the highscores screen; extra rows are clipped.
+pub const HIGHSCORES_MAX_ROWS: usize = 10;
+
+/// Highscores screen geometry: title band, a clipped list of at most
+/// [`HIGHSCORES_MAX_ROWS`] rows that never overdraws the bottom-right Back
+/// button, and the Back button itself.
+pub struct HighscoresLayout {
+    pub panel: Rect,
+    pub title_y: f32,
+    pub title_font: u16,
+    /// First row baseline.
+    pub list_top: f32,
+    /// Vertical advance per row.
+    pub row_step: f32,
+    /// Rows below this baseline are clipped; never overlap `back`.
+    pub list_bottom: f32,
+    /// Maximum number of rows to draw (10).
+    pub max_rows: usize,
+    pub font: u16,
+    pub back: ui::Button,
+}
+
+/// Pure highscores layout for the given logical screen size.
+pub fn highscores_layout(sw: f32, sh: f32) -> HighscoresLayout {
+    let u = ui::ui_scale_for(sw, sh);
+    let margin = (16.0 * u).max(8.0);
+    let btn_s = (56.0 * u).min(sh * 0.16);
+    let back = ui::Button::new(
+        "button_prev.png",
+        sw - btn_s * 0.72,
+        sh - btn_s * 0.72,
+        btn_s,
+    );
+    let title_font = (24.0 * u).max(14.0) as u16;
+    let font = (12.0 * u).max(9.0) as u16;
+    let title_y = sh * 0.12;
+    let list_top = sh * 0.22;
+    // Bottom edge clears the Back button's padded hit rect.
+    let back_top = back.cy - back.size / 2.0 - (back.size * 0.16).max(5.0);
+    let list_bottom = (back_top - margin).max(list_top);
+    let panel = Rect::new(
+        margin,
+        title_y,
+        sw - 2.0 * margin,
+        (list_bottom - title_y).max(0.0),
+    );
+    // Ten rows always fit between list_top and list_bottom; never overdraw Back.
+    let row_step = (((list_bottom - list_top) / HIGHSCORES_MAX_ROWS as f32).max(1.0)).min(26.0 * u);
+    HighscoresLayout {
+        panel,
+        title_y,
+        title_font,
+        list_top,
+        row_step,
+        list_bottom,
+        max_rows: HIGHSCORES_MAX_ROWS,
+        font,
         back,
     }
 }
@@ -323,13 +479,27 @@ mod tests {
             "toggle hit rect escapes the panel at {sw}x{sh}: {:?}",
             l.toggle_hit
         );
-        // Probe publishes the clickable rect; its center must be the drawn box
-        // center so a probe tap always lands on the visible control.
+        // The clickable toggle is vertically centered on the drawn box, and
+        // (v1.1 hardening) spans the whole label: it is at least as wide as
+        // box + label offset, so tapping the label text toggles.
         let tb = l.toggle_box.center();
         let th = l.toggle_hit.center();
         assert!(
-            (tb.x - th.x).abs() < 0.01 && (tb.y - th.y).abs() < 0.01,
-            "toggle probe center {th:?} != drawn box center {tb:?} at {sw}x{sh}"
+            (tb.y - th.y).abs() < 0.01,
+            "toggle hit not vertically centered on box at {sw}x{sh}"
+        );
+        assert!(
+            l.toggle_hit.x <= l.toggle_box.x
+                && l.toggle_hit.x + l.toggle_hit.w >= l.toggle_box.x + l.toggle_box.w,
+            "toggle hit must cover the drawn box at {sw}x{sh}"
+        );
+        assert!(
+            l.toggle_hit.w > l.toggle_box.w,
+            "toggle hit rect must be widened past the box to cover the label at {sw}x{sh}"
+        );
+        assert!(
+            l.toggle_hit.contains(tb),
+            "toggle hit must contain the drawn box center at {sw}x{sh}"
         );
         // The clickable toggle must stay clear of every slider drag band.
         for (i, row) in l.sliders.iter().enumerate() {
@@ -345,6 +515,50 @@ mod tests {
             );
         }
 
+        // --- v1.1 additive rows: TAP TIME slider + PARTICLE DENSITY stepper.
+        let tap = &l.tap_slider;
+        assert_inside(tap.track, sw, sh);
+        assert_inside(tap.hit, sw, sh);
+        assert!(
+            tap.track.x >= l.panel.x
+                && tap.track.x + tap.track.w <= l.panel.x + l.panel.w
+                && tap.track.y >= l.panel.y
+                && tap.track.y + tap.track.h <= l.panel.y + l.panel.h,
+            "tap slider track escapes the panel at {sw}x{sh}: {:?}",
+            tap.track
+        );
+        assert!(tap.hit.h >= tap.track.h && tap.hit.w >= tap.track.w);
+        assert!(tap.label_y + tap.font as f32 <= tap.track.y);
+        // TAP TIME sits below PARTICLES.
+        assert_disjoint(tap.hit, l.toggle_hit, "tap slider vs toggle");
+        for (i, row) in l.sliders.iter().enumerate() {
+            assert_disjoint(tap.hit, row.hit, &format!("tap slider vs slider {i}"));
+        }
+
+        let st = &l.particle_stepper;
+        assert_eq!(st.min, PARTICLE_DENSITY_MIN);
+        assert_eq!(st.max, PARTICLE_DENSITY_MAX);
+        assert_inside(st.minus, sw, sh);
+        assert_inside(st.plus, sw, sh);
+        assert!(
+            st.minus.x >= l.panel.x
+                && st.plus.x + st.plus.w <= l.panel.x + l.panel.w
+                && st.minus.y >= l.panel.y
+                && st.minus.y + st.minus.h <= l.panel.y + l.panel.h
+                && st.plus.y >= l.panel.y
+                && st.plus.y + st.plus.h <= l.panel.y + l.panel.h,
+            "stepper escapes the panel at {sw}x{sh}"
+        );
+        assert_disjoint(st.minus, st.plus, "stepper - vs +");
+        assert_disjoint(st.minus, tap.hit, "stepper - vs tap slider");
+        assert_disjoint(st.plus, tap.hit, "stepper + vs tap slider");
+        assert_disjoint(st.minus, l.toggle_hit, "stepper - vs toggle");
+        assert_disjoint(st.plus, l.toggle_hit, "stepper + vs toggle");
+        for (i, row) in l.sliders.iter().enumerate() {
+            assert_disjoint(st.minus, row.hit, &format!("stepper - vs slider {i}"));
+            assert_disjoint(st.plus, row.hit, &format!("stepper + vs slider {i}"));
+        }
+
         // Back button: visual and padded hit rect on-screen, clear of the panel
         // and every settings widget.
         let back = visual_rect(&l.back);
@@ -356,6 +570,9 @@ mod tests {
             assert_disjoint(l.back.rect(), row.hit, &format!("back vs slider {i}"));
         }
         assert_disjoint(l.back.rect(), l.toggle_hit, "back vs toggle");
+        assert_disjoint(l.back.rect(), tap.hit, "back vs tap slider");
+        assert_disjoint(l.back.rect(), st.minus, "back vs stepper -");
+        assert_disjoint(l.back.rect(), st.plus, "back vs stepper +");
     }
 
     fn assert_row_inside_and_disjoint(buttons: &[MenuButton], sw: f32, sh: f32) {
@@ -423,6 +640,9 @@ mod tests {
     /// Widths/heights required by the responsive-layout contract, plus the
     /// 640x336 probe surface that exposed the overlap and a portrait fallback.
     const LAYOUT_SIZES: &[(f32, f32)] = &[
+        (320.0, 240.0),
+        (480.0, 320.0),
+        (640.0, 336.0),
         (480.0, 300.0),
         (480.0, 336.0),
         (480.0, 360.0),
@@ -451,12 +671,13 @@ mod tests {
     fn settings_layout_640x360_widgets_are_inside_the_screen() {
         let l = settings_layout(640.0, 360.0);
         assert_settings_layout_ok(640.0, 360.0);
-        // Toggle box sits inside the panel, above the panel's bottom edge.
+        // Toggle box sits inside the panel.
         assert!(l.toggle_box.y + l.toggle_box.h <= l.panel.y + l.panel.h);
-        assert!((l.toggle_box.center().x - 166.0).abs() < 0.01);
-        assert!((l.toggle_box.center().y - 262.75).abs() < 0.01);
-        assert!((l.back.cx - 609.76).abs() < 0.01);
-        assert!((l.back.cy - 329.76).abs() < 0.01);
+        // Back stays anchored to the bottom-right corner (probe-stable).
+        let btn = (56.0 * ui::ui_scale_for(640.0, 360.0)).min(360.0 * 0.16);
+        assert!((l.back.cx - (640.0 - btn * 0.72)).abs() < 0.01);
+        assert!((l.back.cy - (360.0 - btn * 0.72)).abs() < 0.01);
+        assert!((l.back.size - btn).abs() < 0.01);
     }
 
     #[test]

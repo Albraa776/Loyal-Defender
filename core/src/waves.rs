@@ -68,6 +68,9 @@ pub struct WavePlan {
     pub bonus_bombs: Vec<(i32, i32, bool)>, // (x, y, is_nuke)
     pub bonus_text: bool,
     pub next_bonus_target: Option<i32>,
+    /// Bonus announcement is still on screen: the caller must not treat this
+    /// empty plan as a normal wave start (v1.1 fix for repeated "Wave N").
+    pub waiting: bool,
 }
 
 /// `(int)pow(wave, 1.12)` — `buz.d()`: `a((int) Math.pow(this.e.a(), 1.12d))`.
@@ -288,7 +291,9 @@ impl WavePlanner {
                 return plan;
             }
             if self.bonus_text_alive_ticks > 0 {
-                // Announcement still on screen (bwa lifetime): wait.
+                // Announcement still on screen (bwa lifetime): wait without
+                // re-emitting a WaveStart for the same wave.
+                plan.waiting = true;
                 return plan;
             }
             // Text expired: drop the bonus bombs, schedule the next bonus wave.

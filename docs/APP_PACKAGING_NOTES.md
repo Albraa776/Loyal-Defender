@@ -11,8 +11,8 @@ changes to the game sources.
 | ------------- | ---------------------------------- |
 | App name      | `Loyal Defender`                   |
 | applicationId | `io.github.albraa776.loyaldefender`|
-| versionName   | `1.0.1` (must equal `version.properties`) |
-| versionCode   | `2` (installs as an UPDATE over the released 1.0.0 / code 1) |
+| versionName   | `1.1.0` (must equal `version.properties`) |
+| versionCode   | `4` (installs as an UPDATE over every earlier build) |
 | orientation   | landscape                          |
 | minSdk        | 21                                 |
 | targetSdk     | 35                                 |
@@ -36,7 +36,7 @@ Required content:
 ```toml
 [package]
 name = "loyaldefender"
-version = "1.0.1"        # MUST equal version.properties VERSION_NAME
+version = "1.1.0"        # MUST equal version.properties VERSION_NAME
 edition = "2021"
 
 [lib]
@@ -51,8 +51,8 @@ loyal-defender-core = { path = "../core" }
 [package.metadata.android]
 package_name = "io.github.albraa776.loyaldefender"
 label = "Loyal Defender"
-version_code = 2          # MUST equal version.properties VERSION_CODE
-version_name = "1.0.1"    # MUST equal VERSION_NAME
+version_code = 4          # MUST equal version.properties VERSION_CODE
+version_name = "1.1.0"    # MUST equal VERSION_NAME
 
 android_version = 35
 target_sdk_version = 35
@@ -188,7 +188,8 @@ quad-snd stores every sound as decoded f32 PCM. The two theme loops
 decoding both at startup risks the LMK killing the game on 2 GB Android Go
 devices. Therefore:
 
-- `assets::SFX_FILES` (eager, 30 entries) must NOT contain the loops.
+- `assets::SFX_FILES` (the eager gameplay/menu effects) must NOT contain the
+  loops.
 - `assets::MUSIC_FILES` (2 entries) are decoded lazily on FIRST use of their
   music slot (`Audio::set_music` → `Assets::decode_music`): menu theme when
   the menu is entered, game theme when a match starts.
@@ -203,10 +204,10 @@ and `game/src/audio.rs` (slot-transition state machine) guard this contract.
 
 Entering split-screen resizes the window; because cargo-quad-apk hardcodes
 `android:configChanges="orientation|keyboardHidden|screenSize"`, the activity
-is NOT restarted, and the Rust world re-adapts on the observed viewport drift
-(menus rebuild the decorative world; an active match restarts at the new
-size — the drift is expected within the first moments of a match, when the
-Android inset settle race corrects the world dimensions). `smallestScreenSize`
+is NOT restarted. Since v1.1.0 the Rust world re-adapts on the observed
+viewport drift **without restarting an active match**: the inset settle race
+that previously tore the world down now re-fits the existing match in place.
+`smallestScreenSize`
 **cannot** be added to `activity_attributes` because it would duplicate the
 packager's own `android:configChanges` attribute (aapt2 duplicate-attribute
 error, see the Cargo.toml sample above); a true multi-window restart policy
@@ -217,9 +218,11 @@ would require an upstream cargo-quad-apk change.
 All menus are touch/mouse driven (`ui::Button`, `ui::TextButton`, sliders).
 There is no D-pad/keyboard focus traversal, so Android TV remote navigation
 is future work. The game plays fine with a keyboard once a match starts
-(movement/fire keys in Help), but entering a match from the menu requires a
-pointer (or touch). The Back key is wired (see above); on TV remotes the Back
-button therefore works, but selection requires pointer emulation.
+(arrows / `A` `D` to walk, `W` / `Up` / `Space` to jump, `S` / `Down` to dig —
+there is **no fire key**; rockets fire from a pointer tap/click). Entering a
+match from the menu requires a pointer (or touch). The Back key is wired (see
+above); on TV remotes the Back button therefore works, but selection requires
+pointer emulation.
 
 ## Version single source of truth
 
@@ -257,8 +260,9 @@ warning-free and its tests must pass on Linux without any Android toolchain.
 
 ## Core parity gate
 
-`cargo test --workspace` (which includes the `core/` parity suite) is the
-authoritative behavior gate. The optional `rust-anything` CI gate activates
-only when the file `core/.rust-anything-gate-enabled` is committed — add it
-**only** if the rust-anything bridge/recorded artifacts are committed with
-the crate.
+`cargo test --workspace` (which includes the replayed **core parity subset**)
+is the authoritative automated behavior gate. The harness has 882 recorded
+cases, around 612 with results, and not all are replayed. The optional
+`rust-anything` CI gate activates only when the file
+`core/.rust-anything-gate-enabled` is committed — add it **only** if the
+rust-anything bridge/recorded artifacts are committed with the crate.

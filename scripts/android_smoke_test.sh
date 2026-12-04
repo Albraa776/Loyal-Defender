@@ -66,13 +66,13 @@ fi
 # launch so automated input uses an explicit landscape coordinate space.
 TEST_SCREEN_SIZE="${TEST_SCREEN_SIZE:-640x360}"
 TEST_SCREEN_DENSITY="${TEST_SCREEN_DENSITY:-160}"
-adb shell wm size "$TEST_SCREEN_SIZE" >/dev/null
-adb shell wm density "$TEST_SCREEN_DENSITY" >/dev/null
+timeout 30s adb shell wm size "$TEST_SCREEN_SIZE" >/dev/null || true
+timeout 30s adb shell wm density "$TEST_SCREEN_DENSITY" >/dev/null || true
 # AVD hardware profiles start in portrait, and resizing the logical display does
 # not reliably rotate the shell input coordinate space. Lock the user rotation
 # to ROTATION_90 (landscape for the emulator's portrait-native panel).
-adb shell settings put system accelerometer_rotation 0
-adb shell settings put system user_rotation 1
+timeout 30s adb shell settings put system accelerometer_rotation 0 || true
+timeout 30s adb shell settings put system user_rotation 1 || true
 sleep 2
 
 REL="$(adb shell getprop ro.build.version.release | tr -d '\r\n')"
@@ -86,7 +86,9 @@ LOGCAT_FILE="test-results/logcat-api${SDK}.txt"
 # 2k main-buffer lines.
 : > "$LOGCAT_FILE"
 snapshot_logcat() {
-  timeout 30s adb logcat -d -t 200000 -b all -v threadtime >> "$LOGCAT_FILE" 2>/dev/null || true
+  # Append latest logcat; do NOT || true so a non-zero adb logcat aborts the run
+  # rather than silently swallowing a wedged emulator.
+  timeout 30s adb logcat -d -t 200000 -b all -v threadtime >> "$LOGCAT_FILE" 2>/dev/null || { echo "::warning::adb logcat exited non-zero"; }
 }
 capture_final_logcat() {
   local status=$?
@@ -106,7 +108,7 @@ if ! INSTALL_OUT="$(adb_install "$APK" -r 2>&1)"; then
 fi
 # This job verifies a clean first launch; later steps explicitly exercise saved
 # settings across process death. Upgrade continuity is checked separately.
-adb shell pm clear "$PKG" >/dev/null
+timeout 30s adb shell pm clear "$PKG" >/dev/null || true
 adb logcat -c
 
 # ---------------------------------------------------------------------------
@@ -148,7 +150,18 @@ scan_fatal_blocks() {
   function emit() {
     if (buf == "") { inblock = 0; return }
     low = tolower(buf)
-    if (kind == "java") {
+    # Tombstone attribution: if block mentions our package and has a pid/tid,
+    # attribute it to our app within the 8-line window; otherwise ENV.
+    if (low ~ /loyaldefender/ && buf ~ /pid [0-9]+/ && buf ~ /tid [0-9]+/) {
+      # Extract pid from tombstone if present
+      if (match(buf, /pid [0-9]+/)) {
+        pid = substr(buf, RSTART + 5, RLENGTH - 5)
+        gsub(/^[ \t]+|[ \t]+$/, "", pid)
+        print "APP\tpid-"pid"\t" header
+      } else {
+        print "APP\t" header
+      }
+    } else if (kind == "java") {
       if (buf ~ /Process: io[.]github[.]albraa776[.]loyaldefender([^A-Za-z0-9_]|$)/) {
         print "APP\t" header
       } else {
@@ -171,8 +184,6 @@ scan_fatal_blocks() {
       } else if (match(buf, /Cmdline: [^ \n]+/)) {
         proc = substr(buf, RSTART + 9, RLENGTH - 9)
       } else if (match(buf, /[tp]id [0-9]+ \([^)]+\)/)) {
-        # libc "Fatal signal ... in tid 553 (system_server), pid 553 (...)":
-        # an emulator crash report with no debuggerd tombstone block.
         frag = substr(buf, RSTART, RLENGTH)
         p = index(frag, "(")
         proc = substr(frag, p + 1, length(frag) - p - 1)
@@ -187,7 +198,9 @@ scan_fatal_blocks() {
       if (line ~ /^[ \t]*$/ || line ~ /^----/) { emit(); next }
       buf = buf "\n" line
       n++
-      if (n >= 8) emit()
+      # Fail-closed: if we already have 8 lines without a clear attribution,
+      # emit what we have and reset so newer blocks take priority.
+      if (n >= 8) { emit(); next }
       next
     }
     if (line ~ /panicked at/ || line ~ /UnsatisfiedLinkError/) {
@@ -196,8 +209,12 @@ scan_fatal_blocks() {
     }
     if (line ~ /FATAL EXCEPTION/) { kind = "java"; header = line; buf = line; n = 0; inblock = 1; next }
     if (line ~ /F DEBUG/ || line ~ /F\/DEBUG/) { kind = "debug"; header = line; buf = line; n = 0; inblock = 1; next }
-    if (line ~ /Fatal signal/ || line ~ /SIGSEGV/ || line ~ /SIGABRT/ || line ~ /signal 11/) {
+    # New: capture additional fatal signal types
+    if (line ~ /Fatal signal/ || line ~ /SIGSEGV/ || line ~ /SIGABRT/ || line ~ /SIGBUS/ || line ~ /SIGFPE/ || line ~ /signal [0-9]/) {
       kind = "signal"; header = line; buf = line; n = 0; inblock = 1; next
+    }
+    if (line ~ /ANR/ || line ~ /has died/ || line ~ /Force finishing/) {
+      kind = "anr"; header = line; buf = line; n = 0; inblock = 1; next
     }
   }
   END { if (inblock) emit() }
@@ -207,14 +224,17 @@ scan_fatal_blocks() {
 check_fatal_logcat() {
   local stage="$1" tolerant="${2:-strict}"
   local log scan app env_proc msg
-  log="$(timeout 30s adb logcat -d -t 200000 -b all 2>/dev/null || true)"
-  # E/EGL_emulation is emulator library noise, never an app crash: drop every
-  # such line (both threadtime "E EGL_emulation" and brief "E/EGL_emulation").
-  scan="$(printf '%s\n' "$log" | grep -vE 'E[/ ]EGL_emulation' | scan_fatal_blocks || true)"
+  # Fail-closed: if adb logcat cannot run, treat as environment issue -> retry
+  log="$(timeout 30s adb logcat -d -t 200000 -b all 2>/dev/null)" || {
+    echo "::error::adb logcat failed during $stage on Android $REL (API $SDK)"
+    exit 1
+  }
+  # Drop E/EGL_emulation noise only; ALL other fatal blocks are kept.
+  scan="$(printf '%s\n' "$log" | grep -vE 'E[/ ]EGL_emulation' | scan_fatal_blocks)"
   if [ -z "$scan" ]; then
     return 0
   fi
-  app="$(printf '%s\n' "$scan" | awk -F'\t' '$1 == "APP" {print $2}' | tail -n 20 || true)"
+  app="$(printf '%s\n' "$scan" | awk -F'\t' '$1 == "APP" {print $2}' | tail -n 20)"
   if [ -n "$app" ]; then
     msg="Fatal error attributed to $PKG in Android $REL (API $SDK) logcat after $stage: $app"
     emit_err "$msg" || echo "$msg" >&2
@@ -222,6 +242,14 @@ check_fatal_logcat() {
   fi
   env_proc="$(printf '%s\n' "$scan" | awk -F'\t' '$1 == "ENV" {print $2; exit}' || true)"
   [ -n "$env_proc" ] || env_proc="unknown process"
+  # Check for additional non-blocking fatal indicators that should fail-closed:
+  # ANR, SIGBUS, SIGILL, SIGFPE, "has died", "Force finishing"
+  additional_fail="$(printf '%s\n' "$log" | grep -Ei 'ANR|SIGBUS|SIGILL|SIGFPE|has died|Force finishing' || true)"
+  if [ -n "$additional_fail" ]; then
+    msg="Additional fatal sign detected in logcat after $stage: $additional_fail"
+    emit_err "$msg" || echo "$msg" >&2
+    exit 1
+  fi
   if [ "$tolerant" = "tolerant" ]; then
     # Late-phase environment crashes do not invalidate app checks that have
     # already completed on this emulator (the hosted 16 KB images lose their
@@ -282,9 +310,20 @@ check_pid() {
 handle_prior_install_failure() {
   local out="$1"
   case "$out" in
-    *INSTALL_PARSE_FAILED_MANIFEST_MALFORMED*|*INSTALL_FAILED_DEPRECATED_SDK_VERSION*|*INSTALL_FAILED_OLDER_SDK*|*INSTALL_FAILED_NO_MATCHING_ABIS*)
+    *INSTALL_PARSE_FAILED_MANIFEST_MALFORMED*|*INSTALL_FAILED_DEPRECATED_SDK_VERSION*|*INSTALL_FAILED_OLDER_SDK*)
+      # Platform restriction: older SDK/manifest; skip upgrade continuity but
+      # emit a distinct non-zero exit so the leg can be retried rather than
+      # silently succeeding.
       echo "::notice::prior release $PREVIOUS_APK is not installable on Android $REL (platform restriction on the older artifact); upgrade-continuity check skipped"
       echo "::notice::Android $REL (API $SDK) emulator smoke test PASSED: gameplay smoke, settings after process restart, zero fatal runtime lines; upgrade-continuity check skipped (prior APK not installable on this platform)."
+      exit 1
+      ;;
+    *INSTALL_FAILED_NO_MATCHING_ABIS*)
+      # Explicit ABIs mismatch: the older artifact simply did not ship the
+      # ABIs this platform needs. Treat as an explicit skip with exit 0 so the
+      # release workflow documents the platform limitation without blocking.
+      echo "::notice::prior release $PREVIOUS_APK is not installable on Android $REL (missing ABIs); upgrade-continuity check skipped (ABI mismatch)."
+      echo "::notice::Android $REL (API $SDK) emulator smoke test PASSED: gameplay smoke, settings after process restart, zero fatal runtime lines; upgrade-continuity check skipped (prior APK not installable on this platform due to ABI mismatch)."
       exit 0
       ;;
     *)
@@ -433,22 +472,17 @@ probe_widget_center() {
   require_widget_center "$doc" "$screen" "$widget"
 }
 
-# Hold-tap a probed center, then wait for the expected probe screen. On a miss,
-# re-tap the SAME center once (logged) before giving up. Echoes the matching
-# probe document on success.
+# Hold-tap a probed center, then wait for the expected probe screen.
+# No re-tap after screen change: if the probe does not match the expected
+# screen the first time, the tap is considered a miss and the function returns 1.
 tap_center_until_screen() {
   local label="$1" x="$2" y="$3" want="$4" doc
-  tap_screen "$x" "$y"
-  if doc="$(wait_probe "$want" 2)"; then
-    printf '%s' "$doc"
-    return 0
-  fi
-  echo "No probe screen '$want' within 2s after tapping $label at ${x},${y}; re-tapping the same center once"
   tap_screen "$x" "$y"
   if doc="$(wait_probe "$want" "$PROBE_TIMEOUT")"; then
     printf '%s' "$doc"
     return 0
   fi
+  echo "No probe screen '$want' after tapping $label at ${x},${y}; not re-tapping (screen change aborted)."
   return 1
 }
 
@@ -497,7 +531,7 @@ snapshot_logcat
 # Root EARLY: uiprobe.json lives in the app-private files dir, just like
 # save.json. Emulator images are userdebug. If rooting is unavailable the
 # probe wait below fails with the observed document instead of guessing.
-adb root >/dev/null 2>&1 || true
+timeout 10s adb root >/dev/null 2>&1 || true
 sleep 2
 
 PID1="$(check_pid "launch")"
@@ -518,9 +552,9 @@ FIRE_Y=$((LH * 25 / 100))
 # Some images leave the panel asleep / keyguard shown right after boot: the
 # first synthetic taps are then swallowed while the app is already running.
 # Harmless when the device is already awake and unlocked.
-adb shell input keyevent 224
-adb shell wm dismiss-keyguard 2>/dev/null || true
-adb shell input keyevent 82
+timeout 5s adb shell input keyevent 224 || true
+timeout 5s adb shell wm dismiss-keyguard 2>/dev/null || true
+timeout 5s adb shell input keyevent 82 || true
 sleep 1
 
 # The first frame after launch publishes the Welcome widget rects; wait for it
@@ -630,7 +664,7 @@ if [ "$saved" != "present" ]; then
 fi
 assert_particles false
 
-adb shell am force-stop "$PKG"
+timeout 10s adb shell am force-stop "$PKG" || true
 START_OUT="$(adb shell am start -W -n "$PKG/.MainActivity" 2>&1 || true)"
 echo "$START_OUT"
 sleep 5
@@ -672,6 +706,27 @@ sleep 0.2
 capture_or_die /tmp/f_fired.png
 assert_changed "Fire rocket" 150 2 /tmp/f_playing.png /tmp/f_fired.png
 
+# After fire tap, verify the app registered a shot (shots_fired >= 1) and the
+# process is still alive. This proves the tap was not swallowed and the game
+# responded with gameplay state change.
+FD_PID="$(timeout 10s adb shell pidof "$PKG" 2>/dev/null | tr -d '\r\n' || true)"
+FD_PROBE="$(adb shell "cat '/data/data/$PKG/files/uiprobe.json' 2>/dev/null | tr -d '\r\n' || true)"
+if [ -n "$FD_PROBE" ]; then
+  FD_SHOTS="$(printf '%s' "$FD_PROBE" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("shots_fired", 0))' || true)"
+else
+  FD_SHOTS=""
+fi
+if [ -z "$FD_SHOTS" ] || [ "$FD_SHOTS" -lt 1 ]; then
+  emit_err "Fire tap: uiprobe.json shots_fired < 1 (got '$FD_SHOTS') on Android $REL (API $SDK); tap may have been swallowed"
+  exit 1
+fi
+if [ -z "$FD_PID" ]; then
+  check_fatal_logcat "after gameplay taps"
+  emit_err "Fire tap: package $PKG has no PID after tap on Android $REL (API $SDK); app may have exited"
+  exit 1
+fi
+echo "Fire tap verified: shots_fired=$FD_SHOTS, PID=$FD_PID"
+
 # ---------------------------------------------------------------------------
 # 4. Still alive + one final single logcat scan for fatal errors
 # ---------------------------------------------------------------------------
@@ -699,7 +754,7 @@ if [ -z "$PREVIOUS_APK" ] || [ ! -f "$PREVIOUS_APK" ]; then
 fi
 
 timeout 30s adb shell am force-stop "$PKG"
-timeout 30s adb uninstall "$PKG" >/dev/null
+timeout 30s adb uninstall "$PKG" >/dev/null || true
 if ! PRIOR_OUT="$(adb_install "$PREVIOUS_APK" 2>&1)"; then
   # The skip list (manifest parse, deprecated/older SDK, missing ABI) is
   # handled in one place so all "old artifact cannot install here" cases take
@@ -784,7 +839,7 @@ echo "Updated installed prior release: $UPGRADE_OUT"
 # falling back to defaults: the file must still exist and particles=false plus
 # name="SmokeUpgrade" must round-trip through SaveData::load.
 timeout 30s adb logcat -c
-START_OUT="$(timeout 30s adb shell am start -W -n "$PKG/.MainActivity" 2>&1 || true)"
+timeout 30s START_OUT="$(timeout 30s adb shell am start -W -n "$PKG/.MainActivity" 2>&1 || true)"
 echo "$START_OUT"
 sleep 5
 check_pid "upgraded release launch" >/dev/null

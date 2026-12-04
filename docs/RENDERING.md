@@ -30,6 +30,20 @@ enforced by unit tests in `game/src/render.rs`.
 - **UI is screen space** (`set_default_camera`): menus, HUD, banners, pause
   overlay, game-over. Text must never be mirrored.
 
+## Aircraft animation and damage effects (v1.1.0)
+
+The animated-aircraft and crash work must stay inside the existing camera
+contract:
+
+- **Banking** and **vertical bobbing** should be presentation-layer transforms
+  on the plane sprite (rotation/offset), leaving the simulation position and the
+  world camera untouched.
+- **Rotors, props and exhaust** are drawn in world space under the same camera.
+- **Hit flash, sparks, smoke and wreck parts** are world-space effects; only the
+  horizontal facing flip (`flip_x`) is legitimate, never a per-item `flip_y`.
+- These effects do not require a render-target/post-processing pass, so the
+  y-down camera invariant above still applies.
+
 ## Macroquad specifics (0.4.16)
 
 `Camera2D::from_display_rect` builds a y-up rect: `zoom.y = -2/h`, then

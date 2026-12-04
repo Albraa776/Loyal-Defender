@@ -32,31 +32,36 @@ Tag runs additionally publish a GitHub Release with both files attached.
 3. Tag and push:
 
    ```sh
-   git tag v1.0.0        # must match VERSION_NAME after the leading "v"
-   git push origin v1.0.0
+   git tag v1.1.0        # must match VERSION_NAME after the leading "v"
+   git push origin v1.1.0
    ```
 
 4. Wait for `release.yml` to finish; the release appears under
    <https://github.com/Albraa776/Loyal-Defender/releases> with the APK and
    source ZIP attached. Tag builds additionally gate on the emulator smoke-test
-   matrix (API 21 / 22 / 28 / 30 / 34 / 35 / 36; see [BUILD.md](BUILD.md)) — all seven legs must
-   pass before the GitHub Release is published.
+   matrix (see [BUILD.md](BUILD.md)): the **six blocking legs**
+   (API 21 / 22 / 28 / 30 / 34 / 35) must pass before the GitHub Release is
+   published. The API 36 leg still runs and reports, but an environment OOM in
+   its hosted-runner guest does not block publishing.
 5. Smoke-test: install the APK over the previous version on a real device
    (must update in place — that is what the public keystore guarantees, plus a
-   strictly increasing `VERSION_CODE`: 1.0.1/code 2 updates over 1.0.0/code 1)
-   and start a game. If it installs and boots, the release is good.
+   strictly increasing `VERSION_CODE`: **1.1.0/code 4** updates over any earlier
+   build) and start a game. If it installs and boots, the release is good.
 
 ## Tag/version convention
 
-- Tags are `v` + `VERSION_NAME`, e.g. `v1.0.0`. The workflow verifies the tag
+- Tags are `v` + `VERSION_NAME`, e.g. `v1.1.0`. The workflow verifies the tag
   matches `version.properties` on tag builds.
 - `VERSION_CODE` must strictly increase with every release; `VERSION_NAME`
-  follows semver-ish `MAJOR.MINOR.PATCH`.
+  follows semver-ish `MAJOR.MINOR.PATCH`. The current release is **1.1.0**,
+  version code **4**.
 
-## Reproducibility notes
+## Signing notes
 
 - APK signing uses the committed public keystore
   (`branding/loyal-defender.keystore`, alias `loyaldefender`), so anyone can
-  rebuild the exact same signed artifact from the same source.
+  verify a build's signature and produce an installable update. This is **not**
+  a claim that an independently built APK is byte-for-byte identical; toolchain
+  and packaging differences can change the output.
 - Never rotate the keystore casually: rotating breaks "update over previous
   install" for every existing user. The current key is valid for 30 years.

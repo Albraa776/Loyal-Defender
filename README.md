@@ -11,17 +11,21 @@ for Android 5.0+.
 ## Features
 
 - Classic anti-air defense gameplay (see [docs/GAME_SPEC.md](docs/GAME_SPEC.md))
-- Enhanced modern profile: faster smooth movement, unrestricted wave-scaled
-  rocket volleys, three-hit armour, five lives, auto-flak at paratroopers,
-  grounded-soldier targeting, cinematic dive crashes, short-lived smoke/debris,
-  and the Protection Aura / Helper Bot gifts (see
-  [docs/ENHANCEMENTS.md](docs/ENHANCEMENTS.md))
+- v1.1.0 modern profile: faster smooth movement, wave-scaled rocket volleys,
+  three-hit aircraft with clear hit flash, sparks and smoke, fully animated
+  aircraft (banking, vertical bobbing, spinning rotors and props, exhaust
+  trails), crashes that shed physical wreck parts, a snappier jump (higher
+  impulse, stronger gravity, faster swipe recognition and a short input
+  buffer), remastered sound effects and new menu/game themes, plus the
+  Protection Aura / Helper Bot gifts (see
+  [docs/ENHANCEMENTS.md](docs/ENHANCEMENTS.md) and the canonical
+  [docs/SHIPPED_PROFILE.md](docs/SHIPPED_PROFILE.md))
 - Pure-logic game core (`core/`) with parity tests, separate from the
   macroquad presentation layer (`game/`)
-- Landscape orientation, touch + keyboard controls
+- Landscape orientation, touch + keyboard controls; menus are pointer-only
 - One **universal APK**: `arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86` in a single file
 - minSdk 21 (Android 5.0), targetSdk 35
-- Fully reproducible builds on GitHub Actions — no local Android toolchain needed
+- Signed APKs build in GitHub Actions — no local Android toolchain needed
 - Sound effects shipped as OGG Vorbis (converted at build time from committed
   WAV masters)
 
@@ -37,21 +41,31 @@ for Android 5.0+.
 > **Updating from v1.0.0?** That build packaged the native library under the
 > wrong name and crashes on launch (Android 9 logcat: `couldn't find
 > "libloyaldefender.so"`). Install v1.0.1 or newer over it; the version code is
-> higher, so it replaces the broken install normally. Details in
-> [docs/ENHANCEMENTS.md](docs/ENHANCEMENTS.md).
+> higher, so it replaces the broken install normally. v1.1.0 is version code 4
+> and updates over any earlier build in place. See [CHANGELOG.md](CHANGELOG.md)
+> for the release history and [docs/ENHANCEMENTS.md](docs/ENHANCEMENTS.md) for
+> details.
 
 ## Controls
 
-| Action            | Touch                                   | Keyboard            |
-| ----------------- | --------------------------------------- | ------------------- |
-| Fire rockets      | tap anywhere                            | click / Space       |
-| Walk              | hold away from the gun                  | arrows / A D        |
-| Jump              | swipe                                   | W / Up / Space      |
-| Dig tunnel        | hold on the gun, then drag              | S / Down (hold)     |
-| Pause             | on-screen button / Back key             | Esc / P             |
+| Action            | Touch                                   | Desktop (mouse / keyboard) |
+| ----------------- | --------------------------------------- | -------------------------- |
+| Fire rockets      | short tap anywhere                      | left mouse click           |
+| Walk              | hold away from the gun                  | arrows / A D               |
+| Jump              | swipe                                   | W / Up / Space             |
+| Dig tunnel        | hold on the gun, then drag              | S / Down (hold)            |
+| Pause             | on-screen button / Back key             | Esc / P                    |
 
-(Exact in-game bindings are defined by the game code; the table above is the
-canonical intent. See [docs/GAME_SPEC.md](docs/GAME_SPEC.md).)
+Notes:
+
+- **There is no desktop fire key.** Rockets fire from a pointer tap/click;
+  **Space is the jump** key (alongside `W` / `Up`).
+- **Menus are pointer-only.** There is no D-pad/keyboard focus traversal yet,
+  so entering a match from the menu needs touch or a mouse.
+- A second finger's short tap fires while another finger holds to walk.
+
+(Bindings are implemented in `game/src/input.rs`; the original game's controls
+are described in [docs/GAME_SPEC.md](docs/GAME_SPEC.md).)
 
 ## Building
 
@@ -84,9 +98,13 @@ self-signed, **publicly committed** keystore:
 
 This is not a secret and must never be treated as one. It exists so that:
 
-1. Every release is reproducible by anyone, and
+1. Anyone can verify an APK's signature and produce a build the platform will
+   accept, and
 2. Installing a newer APK updates an existing installation instead of
    conflicting with it.
+
+The CI build is the release artifact; the committed key makes its signature
+checkable by anyone, but it is not a claim of bit-for-bit reproducible output.
 
 ## Credits
 
@@ -109,8 +127,21 @@ loyal-defender/
 ├── core/            # pure game logic crate (no I/O), parity-tested
 ├── game/            # macroquad app crate; Android entry point + assets
 ├── branding/        # icon.png (app icon), keystore + signing properties
-├── docs/            # game spec, build/release docs, packaging notes
+├── docs/            # game spec, shipped profile, build/release notes
 ├── scripts/         # CI helper scripts (asset prep, icon mipmaps)
 ├── version.properties   # single source of truth for app version
+├── CHANGELOG.md     # release history
+├── ASSETS.md        # asset sources and licensing
 └── .github/workflows/   # validate.yml (PR gate), release.yml (APK + ZIP)
 ```
+
+## Documentation
+
+- [CHANGELOG.md](CHANGELOG.md) — what changed in each release.
+- [docs/SHIPPED_PROFILE.md](docs/SHIPPED_PROFILE.md) — the canonical description
+  of what v1.1.0 actually ships.
+- [docs/GAME_SPEC.md](docs/GAME_SPEC.md) — the original Air Attack behavior
+  specification.
+- [docs/ENHANCEMENTS.md](docs/ENHANCEMENTS.md) — deliberate deltas from the
+  original.
+- [ASSETS.md](ASSETS.md) — asset provenance and licensing.

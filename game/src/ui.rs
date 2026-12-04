@@ -467,6 +467,189 @@ impl TextButton {
 }
 
 // ---------------------------------------------------------------------------
+// Disabled button + ranged slider + stepper
+
+impl Button {
+    /// Draw dimmed, non-interactive (e.g. Help prev/next at the ends).
+    /// Never fires; reserved rect/geometry is unchanged.
+    pub fn draw_disabled(&self, assets: &Assets) -> bool {
+        let tex = assets.t(self.name);
+        let size = self.size;
+        // Dim the art so the disabled state reads clearly; never fires.
+        draw_texture_ex(
+            &tex,
+            self.cx - size / 2.0,
+            self.cy - size / 2.0,
+            Color::new(1.0, 1.0, 1.0, 0.30),
+            DrawTextureParams {
+                dest_size: Some(vec2(size, size)),
+                ..Default::default()
+            },
+        );
+        false
+    }
+}
+
+/// Draw a labeled slider with an explicit `min..=max` range. Same geometry
+/// contract as [`slider_at`]; returns the new value while the pointer drags
+/// inside `hit`. `value_label` is shown right-aligned instead of `N%`.
+pub fn slider_at_range(
+    assets: &Assets,
+    label: &str,
+    label_y: f32,
+    track: Rect,
+    hit: Rect,
+    value: u32,
+    min: u32,
+    max: u32,
+    value_label: &str,
+    font_size: u16,
+) -> Option<u32> {
+    let u = ui_scale();
+    let value = value.clamp(min, max.max(min));
+    let span = (max.saturating_sub(min)).max(1) as f32;
+    text_plain(
+        assets,
+        label,
+        track.x,
+        label_y + font_size as f32,
+        font_size,
+        theme::STEEL,
+    );
+    let vdims = measure_text(value_label, Some(&assets.font), font_size, 1.0);
+    text_plain(
+        assets,
+        value_label,
+        track.x + track.w - vdims.width,
+        label_y + font_size as f32,
+        font_size,
+        theme::GOLD_SOFT,
+    );
+    // Track.
+    draw_rect_rec(
+        Rect::new(track.x - 2.0, track.y - 2.0, track.w + 4.0, track.h + 4.0),
+        Color::new(0.0, 0.0, 0.0, 0.5),
+    );
+    draw_rect_rec(track, Color::new(0.25, 0.28, 0.30, 1.0));
+    let frac = (value - min) as f32 / span;
+    draw_rect_rec(
+        Rect::new(track.x, track.y, track.w * frac, track.h),
+        theme::OLIVE_BRIGHT,
+    );
+    draw_rectangle_lines(
+        track.x - 2.0,
+        track.y - 2.0,
+        track.w + 4.0,
+        track.h + 4.0,
+        1.5,
+        theme::PANEL_EDGE,
+    );
+    // Handle.
+    let hx = track.x + track.w * frac;
+    let hy = track.y + track.h / 2.0;
+    let handle_r = (11.0 * u).clamp(7.0, 14.0);
+    let active = hit.contains(pointer_pos()) && pointer_down();
+    draw_circle(
+        hx,
+        hy,
+        handle_r,
+        if active {
+            theme::GOLD
+        } else {
+            theme::GOLD_SOFT
+        },
+    );
+    draw_circle_lines(hx, hy, handle_r, 1.5, Color::new(0.0, 0.0, 0.0, 0.7));
+    // Interaction: drag anywhere in the row's hit band while held.
+    if pointer_down() {
+        let p = pointer_pos();
+        if hit.contains(p) {
+            let v = ((p.x - track.x) / track.w * span + min as f32)
+                .round()
+                .clamp(min as f32, max.max(min) as f32) as u32;
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Direction returned by [`stepper_at`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepperChange {
+    /// `-` pressed: decrease value.
+    Decrease,
+    /// `+` pressed: increase value.
+    Increase,
+}
+
+/// Draw a discrete stepper row: label, `-` / `+` buttons and current value.
+/// `value` is clamped to `min..=max` for display; the `-` button is drawn
+/// disabled at `min` and `+` at `max`. Returns the requested change; the
+/// caller clamps and persists.
+pub fn stepper_at(
+    assets: &Assets,
+    label: &str,
+    label_x: f32,
+    label_y: f32,
+    minus: Rect,
+    plus: Rect,
+    value_center: (f32, f32),
+    value: u8,
+    min: u8,
+    max: u8,
+    font_size: u16,
+) -> Option<StepperChange> {
+    let value = value.clamp(min, max.max(min));
+    text_plain(
+        assets,
+        label,
+        label_x,
+        label_y + font_size as f32,
+        font_size,
+        theme::STEEL,
+    );
+
+    let dec_ok = value > min;
+    let inc_ok = value < max;
+    let dim = Color::new(0.45, 0.45, 0.45, 0.6);
+
+    let draw_btn = |rect: Rect, glyph: &str, enabled: bool| {
+        draw_rect_rec(rect, Color::new(0.0, 0.0, 0.0, 0.5));
+        draw_rectangle_lines(rect.x, rect.y, rect.w, rect.h, 2.0, theme::PANEL_EDGE);
+        let c = rect.center();
+        text_plain_centered(
+            assets,
+            glyph,
+            c.x,
+            c.y + font_size as f32 * 0.34,
+            font_size,
+            if enabled { theme::GOLD_SOFT } else { dim },
+        );
+    };
+    draw_btn(minus, "-", dec_ok);
+    draw_btn(plus, "+", inc_ok);
+
+    text_plain_centered(
+        assets,
+        &value.to_string(),
+        value_center.0,
+        value_center.1 + font_size as f32 * 0.34,
+        font_size,
+        theme::GOLD_SOFT,
+    );
+
+    let dec_clicked = clicked_simple(minus) && dec_ok;
+    let inc_clicked = clicked_simple(plus) && inc_ok;
+    if dec_clicked {
+        Some(StepperChange::Decrease)
+    } else if inc_clicked {
+        Some(StepperChange::Increase)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Slider (0..=100)
 
 /// Draw a labeled slider using geometry produced by `layout.rs`. `label_y` is

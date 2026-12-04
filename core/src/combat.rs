@@ -7,6 +7,11 @@ pub use crate::waves::flak_cooldown_frames as flak_cooldown;
 
 /// Gun/ground-unit hit points (`bwt.i = 80`) and regen (`+1 hp/frame`).
 pub const HP: i32 = 80;
+/// Enhanced aircraft durability: every aircraft survives two hits and falls on
+/// the third (explicit v1.1 request). Flak deflection still blocks a hit.
+pub const PLANE_HIT_POINTS: i32 = 3;
+/// White hit-flash duration in simulation ticks (~160 ms at 25 Hz).
+pub const PLANE_HIT_FLASH_TICKS: i32 = 4;
 /// Starting gun lives. The original shipped 3; Loyal Defender starts with 5
 /// (explicit design request) so a run is fairer on phones.
 pub const START_LIVES: i32 = 5;
@@ -79,11 +84,16 @@ pub const WALK_SPEED: f32 = 3.0;
 pub const WALK_ACCEL: f32 = 0.55;
 /// Horizontal air control while jumping (fraction of walk speed).
 pub const AIR_CONTROL: f32 = 0.55;
-/// Jump gravity (`bwm.O()`: +0.2 free fall, +0.1 blocked).
-pub const JUMP_GRAVITY_FREE: f32 = 0.2;
-pub const JUMP_GRAVITY_BLOCKED: f32 = 0.1;
-/// Max fall speed (`bwm.d()`: `N = min(2, N + 0.2)`).
-pub const MAX_FALL_SPEED: f32 = 2.0;
+/// Jump gravity. The original used 0.2/0.1 (very floaty); v1.1 raises it so
+/// take-off and landing feel immediate instead of balloon-like.
+pub const JUMP_GRAVITY_FREE: f32 = 0.34;
+pub const JUMP_GRAVITY_BLOCKED: f32 = 0.22;
+/// Max fall speed (original capped at 2).
+pub const MAX_FALL_SPEED: f32 = 3.2;
+/// v1.1 impulse boost applied to the original `bwm.a()` jump vector. Higher
+/// take-off speed + stronger gravity = a snappier, more responsive jump with
+/// roughly the same clearable height.
+pub const JUMP_IMPULSE_MULT: f32 = 1.30;
 /// Crashing planes dive instead of flipping: the nose tilts toward the ground
 /// up to this angle (radians ≈ 32°) while the descent accelerates smoothly.
 pub const CRASH_TILT_MAX: f32 = 0.56;

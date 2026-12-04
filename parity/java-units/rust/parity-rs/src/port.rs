@@ -60,7 +60,10 @@ fn try_bounded(state: i32, bound: i32) -> Result<i32, String> {
 /// `nextInt(bound)` against a pre-draw state (exact decompiled algorithm).
 fn bounded(state: i32, bound: i32) -> i32 {
     let word = x32(state);
-    if bound.isolate_lowest_one() != 0 {
+    // `isolate_lowest_one() != 0` is true for every positive bound, which made
+    // the power-of-two fold unreachable. The Java loop tests whether the bound
+    // is NOT a power of two: `(bound & (bound - 1)) != 0`.
+    if bound & (bound - 1) != 0 {
         // not a power of two
         return (word & 0x7FFF_FFFF) % bound;
     }

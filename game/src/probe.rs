@@ -79,12 +79,34 @@ fn round1(v: f32) -> f32 {
     (v * 10.0).round() / 10.0
 }
 
+/// Gameplay snapshot published beside the widget rects. CI asserts that a
+/// scripted fire tap increments `shots_fired` and that `tick` advances, so a
+/// green smoke run can no longer be produced by an animated menu alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GameStateProbe {
+    pub shots_fired: u64,
+    pub score: i32,
+    pub wave: i32,
+    pub planes: usize,
+    pub projectiles: usize,
+    pub tick: u64,
+    pub paused: bool,
+}
+
 #[derive(Serialize)]
 struct ProbeDoc<'a> {
     screen: &'a str,
     widgets: BTreeMap<&'a str, WidgetRect>,
     screen_w: f32,
     screen_h: f32,
+    /// Gameplay state captured for CI verification.
+    shots_fired: u64,
+    score: i32,
+    wave: i32,
+    planes: usize,
+    projectiles: usize,
+    tick: u64,
+    paused: bool,
 }
 
 /// Write-on-change probe publisher. Cheap to call every frame: an unchanged
@@ -94,6 +116,7 @@ pub struct Probe {
     dir: Option<PathBuf>,
     last_screen: Option<&'static str>,
     last_size: (u32, u32),
+    last_game: Option<GameStateProbe>,
     /// Backoff after a failed resolve/write so a read-only filesystem is not
     /// hammered every frame.
     retry_after: Option<Instant>,
@@ -108,9 +131,13 @@ impl Probe {
         sw: f32,
         sh: f32,
         widgets: &[(&'static str, WidgetRect)],
+        game: GameStateProbe,
     ) {
         let size = (sw.round() as u32, sh.round() as u32);
-        if self.last_screen == Some(screen) && self.last_size == size {
+        if self.last_screen == Some(screen)
+            && self.last_size == size
+            && self.last_game == Some(game)
+        {
             return;
         }
         if self.retry_after.is_some_and(|t| Instant::now() < t) {
@@ -132,6 +159,13 @@ impl Probe {
                 .collect(),
             screen_w: round1(sw),
             screen_h: round1(sh),
+            shots_fired: game.shots_fired,
+            score: game.score,
+            wave: game.wave,
+            planes: game.planes,
+            projectiles: game.projectiles,
+            tick: game.tick,
+            paused: game.paused,
         };
         let Ok(bytes) = serde_json::to_vec(&doc) else {
             return;
@@ -139,6 +173,7 @@ impl Probe {
         if write_atomic(dir, &bytes).is_ok() {
             self.last_screen = Some(screen);
             self.last_size = size;
+            self.last_game = Some(game);
             self.retry_after = None;
         } else {
             self.retry_after = Some(Instant::now() + Duration::from_secs(1));

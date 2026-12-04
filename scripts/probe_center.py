@@ -1,22 +1,19 @@
 #!/usr/bin/env python3
-"""Print the raw tap coordinate of a Loyal Defender `uiprobe.json` widget.
+"""
+Print the raw tap coordinate of a Loyal Defender `uiprobe.json` widget.
 
-game/src/probe.rs writes the probe document into the app's private files dir
-after the first frame and on every screen change. The widget `x`/`y` values are
-already DEVICE PIXELS: the game runs macroquad with `high_dpi: true`
-(game/src/app.rs), so `screen_width()`/`screen_height()` and therefore every
-widget center live in the same coordinate space that `adb shell input tap`
-consumes. The raw tap target is the probe center itself -- there is NO density
-conversion.
+The game runs macroquad with `high_dpi: true` (game/src/app.rs), so widget
+`x`/`y` values in uiprobe.json are already DEVICE PIXELS. The `adb shell input
+tap` command consumes device pixels directly, so the probe center is the exact
+tap target — no density scaling or conversion is applied.
 
-Evidence: CI run 46269187444, API 34 leg (1280x720 panel with a density of
-320). The probe reported
-`{"screen":"welcome","widgets":{"settings":{"x":826.9,...,"w":93.0},...},
-"screen_w":1280.0,"screen_h":720.0}`, but the old code multiplied each
-coordinate by the display density (2.0x on the 320-density panel) and sent
-the tap to (1653.8, 720) -- outside the 1280-wide display -- so
-Welcome->Settings failed. The API 21/22/28/30/35/36 legs run at a density of
-160 (factor 1.0) and were unaffected, which hid the bug.
+Evidence: CI run 46269187444, API 34 leg (1280x720 panel with density 320).
+The old code multiplied coordinates by the display density (2.0x) and sent
+the tap to (1653.8, 720), which was outside the 1280-wide display, causing
+Welcome->Settings failures. All legs (API 21/22/28/30/35/36) run at density 160
+(factor 1.0), which hid this bug.
+
+The raw tap target is the probe center itself -- there is NO density conversion.
 
 Usage:
   probe_center.py SCREEN WIDGET  < uiprobe.json   # print "x y" (device px)

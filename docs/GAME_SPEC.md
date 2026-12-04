@@ -1,5 +1,13 @@
 # Air Attack (Loyal Defender) — Complete Gameplay Specification
 
+> **What this document is.** This is the reverse-engineered specification of the
+> **original Air Attack** game. It describes the original's rules, not the
+> Loyal Defender rebuild's deliberate changes. Where the shipped game differs,
+> the canonical description of the rebuild is
+> [SHIPPED_PROFILE.md](SHIPPED_PROFILE.md); the deliberate deltas are listed in
+> [ENHANCEMENTS.md](ENHANCEMENTS.md). Unless a section says otherwise, treat
+> this page as original-authority behavior.
+
 Faithful reverse-engineered spec of **Air Attack** by LogiSoft/FourPixels, extracted from
 `dk.logisoft.airattackfull` versionName **4.52**, versionCode **237** (minSdk 14, targetSdk 26,
 landscape-only, `android:isGame`). Everything below is read from the decompiled bytecode
@@ -228,17 +236,21 @@ Spawn (`buz.a(int,int,int,boolean)`, x from `buz.g()`):
 - **Upgrade stars** bought from wave budget (`buz.a(int,int)`): flak 0–2 (`bvk.a(int)`,
   blackstar icons), firerate 0–3 (`bvk.b(int)`, interval `base/2^level`, redstar icons),
   fast once (bluestar). Icons drawn above plane every 6 px (`bvk.c(Canvas)`).
-- **Bullet hit** (`bvk.a(bwq)`): if already crashing → full explosion. If flak plane and
-  off cooldown (`h == 0`) → bullet merely explodes on hull (h cooldown = `215 − 2^flak·35`
-  frames: 145 / 75). Otherwise `rnd(crashOnHitProbability=8) == 0` → catch fire and crash
-  (`c()`), else immediate fireball `c_()` (**crash.ogg**).
+- **Bullet hit** (`bvk.a(bwq)`): if already crashing → full explosion. If the plane has
+  flak (`flak ≥ 1`) and is off cooldown (`h == 0`) → the bullet merely explodes on the
+  hull; the cooldown is `215 − 2^flak·35` frames, i.e. **180 / 145 / 75** for flak levels
+  **0 / 1 / 2** (deflection only applies at level ≥ 1). Otherwise
+  `rnd(crashOnHitProbability=8) == 0` → catch fire and crash (`c()`), else immediate
+  fireball `c_()` (**crash.ogg**).
 - **Crash** (`bvk.c()/g()`): spin `c = 0.01`, `e = 1.1..1.4`, drift `±0.01`; on end:
   1/3 → fireball (**crash.ogg**), else terrain crash: crater + **crashland.ogg**.
   **Pilot eject**: `rnd(pilotEjectProbability=4) == 0` → spawn `bvu` pilot with parachute
   (see 8.3).
 - Plane→gun proximity: crashing/hovering plane touching the gun damages it (`bvk.e()` → `gun.g()`).
 
-Plane types (budget roll `0..5`, 6 re-rolls; `buz.a(int,int)` / `bvn,bwe,bvs,bws,bvp,bwi`):
+Plane types (`buz.a(int,int)` / `bvn,bwe,bvs,bws,bvp,bwi`). The type roll is
+`rnd(7)`; a roll of **6 becomes the bomber (type 0) 50% of the time, otherwise it
+re-rolls `rnd(6)`** (0–5):
 | roll | class | sprite | attack |
 |---|---|---|---|
 | 0 | `bvn` | `bomberplane.png` | drops `bomb.png` bombs (`bwp`) |
@@ -290,9 +302,11 @@ detach + snap up (`A()`). Free-falling > **9.5 frames** then hitting terrain = d
 ### 8.4 Bombs (`d/bvm.java` base + subclasses)
 - Fall at constant `e()·30·scale·d()` px/frame while spinning `+0.1 rad/frame`
   (`bvm.a(...): v = e()·30`, `bvm.d(): b(0.1f)`).
-- **1/80 chance to be a DUD** (`bvh.a(80)==0`): landing starts a **2 s ticking fuse**
-  (**dudbombticking.ogg** every second, countdown number drawn above bomb); explodes
-  normally after; detonates early if the gun touches it.
+- **1/80 chance to be a DUD** (`bvh.a(80)==0`): a ground-unit touch starts a **3 s
+  ticking fuse** (75 ticks at 25 Hz; `bvm.e()` counts `2 - elapsed_seconds` down to
+  **−1**, so the on-bomb countdown shows 2, 1, 0 — an earlier "2 s" reading misread
+  the display). It plays **dudbombticking.ogg** each second and explodes normally
+  after; a touch only arms the fuse, it does not detonate early.
 - Normal ground hit: crater radius `25‰` width flood-dug in terrain, all ground units in
   radius killed (`Game.a(x,y,radius)`), explosion particles from sprite palette,
   screen shake/flash hooks, **bombexplosion.ogg**.
@@ -314,9 +328,11 @@ detach + snap up (`A()`). Free-falling > **9.5 frames** then hitting terrain = d
     poisons ground units on touch (`bwt.N()` → hp drain → death).
   - `bwf` **nuke** (`nuke.png`, dud → `nuke_dud.png`, high-altitude): falls slower
     (`e()·18`, scale 0.8). Air-burst (shot by player): particles +
-    **clusterfragmentexplode.ogg**; **50% chance** to become dud ("Disarmed! Get the
-    warhead!") — then if the gun touches it a supply crate drops from 250 px above
-    ("Warhead traded on black market!", **supplycratepickup.ogg**). Ground hit →
+    **clusterfragmentexplode.ogg**; it **always disarms** — the decompiled fuse check
+    is `bvh.a(1) == 0`, which `nextInt(1)` makes always true (an earlier 50% reading
+    was wrong), so it becomes a dud ("Disarmed! Get the warhead!"). If the gun touches
+    the dud a supply crate drops from 250 px above ("Warhead traded on black market!",
+    **supplycratepickup.ogg**). Ground hit →
     **uranium detonation** `bwg`: frame 1: flash + crater `75‰` + **nuke_part1.ogg**;
     frame 50: **nuke_part2.ogg** + 4 fire fragments + crater `1.8·75‰` + text
     "Depleted Uranium Polution. Clean before it spreads."; frames 60/70: craters
@@ -348,7 +364,7 @@ Wave flow:
    - spawn **`(int)pow(N, 1.12)` planes' worth of budget** (`buz.a(int)`):
      - loop: group size `A = rnd(budget)+1`, per-plane cost `B = rnd(budget)+1`, retry while
        `A·B > budget`; remaining budget = `budget − A·B`.
-     - each `a(remaining, B)` picks **one plane type** (roll `rnd(7)`, 6→re-roll) and spawns
+     - each `a(remaining, B)` picks **one plane type** (`rnd(7)`; a 6 becomes the bomber 50% of the time, otherwise re-rolls `rnd(6)`) and spawns
        `B` planes of it (via `a(B, type, flak, firerate, fast)`), then upgrades are bought:
        while `remaining ≥ B` and `rnd(10) < wave`, up to 10 rolls: roll `rnd(5)`:
        `≤1 && flak<2` → flak++; `≤3 && firerate<3` → firerate++; `==4 && !fast` → fast;
