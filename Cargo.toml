@@ -11,3 +11,9 @@ license = "MIT"
 
 [profile.release]
 opt-level = 3
+
+# Local patch: quad-snd 0.2.8 panicked when its AudioContext was dropped while
+# the OpenSL ES thread was still running (Android activity/process shutdown).
+# The vendored copy breaks out of the receive loop instead of unwrapping.
+[patch.crates-io]
+quad-snd = { path = "vendor/quad-snd" }

@@ -33,6 +33,8 @@ Version code 4. Updates in place over every earlier build.
 - Saves are written atomically and versioned, so a torn write cannot wipe
   progress.
 - Music survives pause and restores correctly after ducking.
+- Vendored `quad-snd` patch: the OpenSL ES thread now exits cleanly when the
+  audio context is dropped instead of panicking during app shutdown/restart.
 - Predictive Back is disabled so the injected Back handling stays reliable on
   Android 13+.
 - CI fails closed on version drift, missing artifacts, or a failed blocking
