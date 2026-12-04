@@ -387,15 +387,14 @@ impl InputManager {
             self.key_jump_latched = false;
         }
 
-        // Emit the pending jump; it stays offered for JUMP_BUFFER_TICKS ticks.
-        if let Some((dir, ticks)) = self.jump_buffer.take() {
+        // Emit the pending jump exactly once. Re-offering it for several ticks
+        // made one swipe consume the double jump (the first jump left the
+        // ground, the buffered re-send immediately spent the second).
+        if let Some((dir, _ticks)) = self.jump_buffer.take() {
             out.push(Input::Jump {
                 dx: dir.x,
                 dy: dir.y,
             });
-            if ticks > 1 {
-                self.jump_buffer = Some((dir, ticks - 1));
-            }
         }
 
         // Keyboard dig (S / Down): carve under the gun, following walk dir.

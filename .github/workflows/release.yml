@@ -425,6 +425,10 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
+      # Booting seven guests at once starves the x86 API 21/22 images on the
+      # hosted runner (adb never sees the device). Two waves of four keeps the
+      # legacy legs reliable without dropping any API level.
+      max-parallel: 4
       matrix:
         include:
           # Android 5.0 — the declared minSdk floor (DEX 035, old verifier path).

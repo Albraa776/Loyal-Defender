@@ -209,11 +209,16 @@ scan_fatal_blocks() {
     }
     if (line ~ /FATAL EXCEPTION/) { kind = "java"; header = line; buf = line; n = 0; inblock = 1; next }
     if (line ~ /F DEBUG/ || line ~ /F\/DEBUG/) { kind = "debug"; header = line; buf = line; n = 0; inblock = 1; next }
-    # New: capture additional fatal signal types
-    if (line ~ /Fatal signal/ || line ~ /SIGSEGV/ || line ~ /SIGABRT/ || line ~ /SIGBUS/ || line ~ /SIGFPE/ || line ~ /signal [0-9]/) {
+    # Fatal signals only. Do NOT match generic `signal 9` (SIGKILL is the
+    # low-memory killer, not an app crash) or unrelated system deaths.
+    if (line ~ /Fatal signal/ || line ~ /SIGSEGV/ || line ~ /SIGABRT/ || line ~ /SIGBUS/ || line ~ /SIGILL/ || line ~ /SIGFPE/) {
       kind = "signal"; header = line; buf = line; n = 0; inblock = 1; next
     }
-    if (line ~ /ANR/ || line ~ /has died/ || line ~ /Force finishing/) {
+    # Only start an ANR/death block when the line names OUR package; system
+    # noise (`/data/anr`, `CanRunInBackground`, system_server OOM) is ignored.
+    if (line ~ /ANR in .*io[.]github[.]albraa776[.]loyaldefender/ ||
+        line ~ /Process io[.]github[.]albraa776[.]loyaldefender.* has died/ ||
+        line ~ /Force finishing.*io[.]github[.]albraa776[.]loyaldefender/) {
       kind = "anr"; header = line; buf = line; n = 0; inblock = 1; next
     }
   }
@@ -229,6 +234,10 @@ check_fatal_logcat() {
     echo "::error::adb logcat failed during $stage on Android $REL (API $SDK)"
     exit 1
   }
+  if [ -z "$log" ]; then
+    echo "::error::adb logcat returned an empty buffer during $stage on Android $REL (API $SDK)"
+    exit 1
+  fi
   # Drop E/EGL_emulation noise only; ALL other fatal blocks are kept.
   scan="$(printf '%s\n' "$log" | grep -vE 'E[/ ]EGL_emulation' | scan_fatal_blocks)"
   if [ -z "$scan" ]; then
@@ -251,14 +260,6 @@ check_fatal_logcat() {
     echo "::warning::emulator environment crashed ($env_proc) after $stage on Android $REL (API $SDK) - app checks already passed; dependent late phases are skipped (environment, not the app)"
     UPGRADE_SKIP=1
     return 0
-  fi
-  # Check for additional fatal indicators that must fail closed in strict
-  # mode: ANR, SIGBUS, SIGILL, SIGFPE, "has died", "Force finishing".
-  additional_fail="$(printf '%s\n' "$log" | grep -Ei 'ANR|SIGBUS|SIGILL|SIGFPE|has died|Force finishing' || true)"
-  if [ -n "$additional_fail" ]; then
-    msg="Additional fatal sign detected in logcat after $stage: $additional_fail"
-    emit_err "$msg" || echo "$msg" >&2
-    exit 1
   fi
   msg="emulator environment crashed ($env_proc) — not the app (Android $REL, API $SDK, after $stage); the leg is retried on a fresh emulator"
   emit_err "$msg" || echo "$msg" >&2
@@ -711,7 +712,7 @@ assert_changed "Fire rocket" 150 2 /tmp/f_playing.png /tmp/f_fired.png
 # process is still alive. This proves the tap was not swallowed and the game
 # responded with gameplay state change.
 FD_PID="$(timeout 10s adb shell pidof "$PKG" 2>/dev/null | tr -d '\r\n' || true)"
-FD_PROBE="$(adb shell "cat '/data/data/$PKG/files/uiprobe.json' 2>/dev/null | tr -d '\r\n' || true)"
+FD_PROBE="$(timeout 10s adb shell cat '/data/data/$PKG/files/uiprobe.json' 2>/dev/null | tr -d '\r\n' || true)"
 if [ -n "$FD_PROBE" ]; then
   FD_SHOTS="$(printf '%s' "$FD_PROBE" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("shots_fired", 0))' || true)"
 else
@@ -842,7 +843,7 @@ echo "Updated installed prior release: $UPGRADE_OUT"
 # falling back to defaults: the file must still exist and particles=false plus
 # name="SmokeUpgrade" must round-trip through SaveData::load.
 timeout 30s adb logcat -c
-timeout 30s START_OUT="$(timeout 30s adb shell am start -W -n "$PKG/.MainActivity" 2>&1 || true)"
+START_OUT="$(timeout 30s adb shell am start -W -n "$PKG/.MainActivity" 2>&1 || true)"
 echo "$START_OUT"
 sleep 5
 check_pid "upgraded release launch" >/dev/null
