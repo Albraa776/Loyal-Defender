@@ -354,7 +354,7 @@ jobs:
           #    and assert dispatchKeyEvent + DisplayCutout present in DEX
           DEX_MAGIC="$(python3 -c "d=open('$INSPECT/classes.dex','rb').read(8); print(d.decode('ascii','replace').replace('\n','\\\\n').replace('\x00','\\\\0'))")"
           [ "$DEX_MAGIC" = 'dex\n035\0' ] || { echo "::error::Unexpected classes.dex magic '$DEX_MAGIC' (want dex\\n035\\0)"; exit 1; }
-          python3 -c "d=open('$INSPECT/classes.dex','rb').read(); assert b'loyaldefender' in d, 'loyaldefender missing from classes.dex'; assert b'loadLibrary' in d, 'loadLibrary missing from classes.dex'; assert b'dispatchKeyEvent' in d, 'dispatchKeyEvent missing from classes.dex'; assert b'DisplayCutout' in d, 'DisplayCutout missing from classes.dex'
+          python3 -c "d=open('$INSPECT/classes.dex','rb').read(); assert b'loyaldefender' in d, 'loyaldefender missing from classes.dex'; assert b'loadLibrary' in d, 'loadLibrary missing from classes.dex'; assert b'dispatchKeyEvent' in d, 'dispatchKeyEvent missing from classes.dex'; assert b'DisplayCutout' in d, 'DisplayCutout missing from classes.dex'"
 
           # 5. Verify manifest has enableOnBackInvokedCallback disabled
           echo "$XMLTREE" | grep -q 'enableOnBackInvokedCallback.*false' || { echo "::error::Missing android:enableOnBackInvokedCallback=false in AndroidManifest.xml"; exit 1; }
