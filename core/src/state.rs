@@ -847,7 +847,10 @@ impl GameState {
         if self.state != State::Playing {
             return;
         }
-        if self.wave.planes_resolved() && !self.has_blocking_bombs() {
+        // While the bonus announcement is on screen the planner intentionally
+        // returns an empty plan; do not emit WaveComplete for the same wave
+        // every 40 ticks while it waits.
+        if !self.wave.bonus_active && self.wave.planes_resolved() && !self.has_blocking_bombs() {
             let prev = self.delay_counter;
             self.delay_counter += 1;
             if prev >= combat::STATE_DELAY_FRAMES {
@@ -1641,10 +1644,18 @@ impl GameState {
                     false,
                 );
                 if r == 1 {
-                    // v1.1: never clamp the chute at the bottom edge (that
-                    // left a unit dangling below the screen, firing forever).
-                    // Let the rider detach and fall out of the world instead.
-                    chute_left_bottom = true;
+                    // Bottom exit: detach and let the rider fall out instead of
+                    // dangling below the screen firing forever. A horizontal
+                    // exit is not a fall — clamp it back on screen so a
+                    // capturable pilot is not deleted mid-air.
+                    if parachute.body.y + parachute.body.h as f32 >= self.height as f32 {
+                        chute_left_bottom = true;
+                    } else {
+                        parachute.body.x = parachute
+                            .body
+                            .x
+                            .clamp(0.0, self.width as f32 - parachute.body.w as f32);
+                    }
                 }
                 physics::move_horizontal(
                     &self.terrain,
@@ -2116,7 +2127,14 @@ impl GameState {
                 kind: plane.kind,
             });
         }
-        if combat::pilot_ejects(&mut self.world_rng, on_fire) {
+        // Roll the ejection BEFORE the wreck is marked burning: an on-fire
+        // plane never ejects (`bvk.c()`), but every crash should still have a
+        // chance to produce the signature wounded-pilot capture.
+        let should_eject = combat::pilot_ejects(&mut self.world_rng, on_fire);
+        if let Some(plane) = self.planes.get_mut(index) {
+            plane.on_fire = true;
+        }
+        if should_eject {
             let (px, py) = eject_at.unwrap();
             self.spawn_parachute_unit(UnitKind::Pilot, px, py, events);
         }
@@ -2161,7 +2179,7 @@ impl GameState {
     /// absorbs two hits and the third downs it. The kill roll (catch fire vs
     /// immediate fireball) is consumed only on the final hit so the RNG stream
     /// stays close to the original single-roll behavior.
-    fn damage_plane(&mut self, index: usize, events: &mut Vec<Event>, ignite: bool) {
+    fn damage_plane(&mut self, index: usize, events: &mut Vec<Event>) {
         let (kind, px, py, hp_left) = {
             let Some(plane) = self.planes.get_mut(index) else {
                 return;
@@ -2170,11 +2188,13 @@ impl GameState {
                 return;
             }
             plane.hit_points -= 1;
-            plane.hit_flash = combat::PLANE_HIT_FLASH_TICKS;
             let c = plane.body.center();
             (plane.kind, c.0, c.1, plane.hit_points)
         };
         if hp_left > 0 {
+            // Flash only the survivable hits; a downed hull immediately enters
+            // the crash path, where it would never tick the flash back down.
+            self.planes[index].hit_flash = combat::PLANE_HIT_FLASH_TICKS;
             events.push(Event::PlaneHit {
                 x: px,
                 y: py,
@@ -2185,11 +2205,6 @@ impl GameState {
         }
         let catch_fire = self.world_rng.next_int_bounded(8) == 0;
         if catch_fire && kind != PlaneKind::Supply {
-            // Bullet-ignited aircraft burn; `pilot_ejects` suppresses the pilot
-            // for on-fire planes, matching the decompiled behavior.
-            if ignite {
-                self.planes[index].on_fire = true;
-            }
             self.start_plane_crash(index, events);
         } else {
             self.destroy_plane_fireball(index, events);
@@ -2228,7 +2243,7 @@ impl GameState {
         // `bvk.a(bwq)`: each bullet removes one of the three durability points.
         // A supply plane still goes straight to a fireball on its last hit
         // (`bxa.c()` override) and drops its crate.
-        self.damage_plane(plane_index, events, true);
+        self.damage_plane(plane_index, events);
     }
 
     // ------------------------------------------------------------------
@@ -3676,10 +3691,10 @@ mod tests {
         assert_eq!(st.planes.len(), 1);
         assert_eq!(st.planes[0].hit_points, combat::PLANE_HIT_POINTS);
 
-        st.damage_plane(0, &mut events, false);
+        st.damage_plane(0, &mut events);
         assert_eq!(st.planes[0].hit_points, 2);
         assert!(!st.planes[0].crashing, "two hits left on the hull");
-        st.damage_plane(0, &mut events, false);
+        st.damage_plane(0, &mut events);
         assert_eq!(st.planes[0].hit_points, 1);
         assert!(!st.planes[0].crashing, "one hit left on the hull");
         assert_eq!(
@@ -3690,7 +3705,7 @@ mod tests {
             2
         );
 
-        st.damage_plane(0, &mut events, false);
+        st.damage_plane(0, &mut events);
         assert_eq!(st.planes[0].hit_points, 0);
         assert!(
             st.planes[0].crashing || st.planes[0].crash_spin == f32::NEG_INFINITY,

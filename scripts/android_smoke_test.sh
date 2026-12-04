@@ -242,22 +242,23 @@ check_fatal_logcat() {
   fi
   env_proc="$(printf '%s\n' "$scan" | awk -F'\t' '$1 == "ENV" {print $2; exit}' || true)"
   [ -n "$env_proc" ] || env_proc="unknown process"
-  # Check for additional non-blocking fatal indicators that should fail-closed:
-  # ANR, SIGBUS, SIGILL, SIGFPE, "has died", "Force finishing"
+  if [ "$tolerant" = "tolerant" ]; then
+    # Late-phase environment crashes do not invalidate app checks that have
+    # already completed on this emulator (the hosted 16 KB images lose their
+    # own system services under load). This must run BEFORE the broad
+    # additional_fail scan, otherwise system_server's own OOM tombstone fails
+    # the leg spuriously. Record it; dependent late phases are skipped.
+    echo "::warning::emulator environment crashed ($env_proc) after $stage on Android $REL (API $SDK) - app checks already passed; dependent late phases are skipped (environment, not the app)"
+    UPGRADE_SKIP=1
+    return 0
+  fi
+  # Check for additional fatal indicators that must fail closed in strict
+  # mode: ANR, SIGBUS, SIGILL, SIGFPE, "has died", "Force finishing".
   additional_fail="$(printf '%s\n' "$log" | grep -Ei 'ANR|SIGBUS|SIGILL|SIGFPE|has died|Force finishing' || true)"
   if [ -n "$additional_fail" ]; then
     msg="Additional fatal sign detected in logcat after $stage: $additional_fail"
     emit_err "$msg" || echo "$msg" >&2
     exit 1
-  fi
-  if [ "$tolerant" = "tolerant" ]; then
-    # Late-phase environment crashes do not invalidate app checks that have
-    # already completed on this emulator (the hosted 16 KB images lose their
-    # own system services under load). Record it; dependent late phases are
-    # skipped by the caller.
-    echo "::warning::emulator environment crashed ($env_proc) after $stage on Android $REL (API $SDK) — app checks already passed; dependent late phases are skipped (environment, not the app)"
-    UPGRADE_SKIP=1
-    return 0
   fi
   msg="emulator environment crashed ($env_proc) — not the app (Android $REL, API $SDK, after $stage); the leg is retried on a fresh emulator"
   emit_err "$msg" || echo "$msg" >&2
@@ -749,8 +750,10 @@ if [ "$UPGRADE_SKIP" -eq 1 ]; then
 fi
 PREVIOUS_APK="$(find artifacts/previous -maxdepth 1 -name 'Loyal-Defender-v*.apk' -print -quit)"
 if [ -z "$PREVIOUS_APK" ] || [ ! -f "$PREVIOUS_APK" ]; then
-  emit_err "No prior published APK found for upgrade verification"
-  exit 1
+  # First release: there is nothing to upgrade from. Skip the continuity
+  # phase explicitly instead of failing the very first publish.
+  echo "::notice::No prior published APK found; upgrade-continuity check skipped (first release)."
+  exit 0
 fi
 
 timeout 30s adb shell am force-stop "$PKG"

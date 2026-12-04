@@ -9,11 +9,10 @@
 //! {"screen":"welcome","widgets":{"play":{"x":226.5,"y":180.0,"w":46.5,"h":46.5},"settings":{"x":413.5,"y":180.0,"w":46.5,"h":46.5}},"screen_w":640.0,"screen_h":360.0}
 //! ```
 //!
-//! Coordinates are **logical** screen pixels — macroquad's `screen_width()` /
-//! `screen_height()`, i.e. physical pixels divided by the display density. `x`
-//! and `y` are the widget CENTER; `w` and `h` are its extent. A smoke test
-//! therefore taps `(x * density, y * density)` and never re-derives layout
-//! math. Rects come from the same [`crate::layout`] helpers the screens draw
+//! Coordinates are **device** pixels as macroquad reports them on Android
+//! (`dpi_scale == 1.0`); the CI smoke script taps them raw. `x` and `y` are
+//! the widget CENTER; `w` and `h` are its extent. Rects come from the same
+//! [`crate::layout`] helpers the screens draw
 //! with, so they cannot silently drift from the rendered UI.
 //!
 //! Writes use a temp file plus rename, so readers never observe a partial

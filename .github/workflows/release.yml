@@ -366,12 +366,13 @@ jobs:
           PNG_COUNT="$(find "$INSPECT/assets/art" -name '*.png' | wc -l)"
           [ "$JPG_COUNT" -eq 0 ] || { echo "::error::Found $JPG_COUNT JPEG files in APK"; exit 1; }
           [ "$WAV_COUNT" -eq 0 ] || { echo "::error::Found $WAV_COUNT WAV files in APK"; exit 1; }
-          [ "$OGG_COUNT" -eq 32 ] || { echo "::error::Expected 32 OGG files, found $OGG_COUNT"; exit 1; }
+          # 32 SFX + 2 music loops (menu_theme_loop, game_theme_loop).
+          [ "$OGG_COUNT" -eq 34 ] || { echo "::error::Expected 34 OGG files (32 SFX + 2 music), found $OGG_COUNT"; exit 1; }
           [ "$PNG_COUNT" -eq 82 ] || { echo "::error::Expected 82 PNG files, found $PNG_COUNT"; exit 1; }
           test -f "$INSPECT/assets/font/joystix.otf" || { echo "::error::Missing assets/font/joystix.otf"; exit 1; }
 
           SIZE_BYTES="$(stat -c%s "$APK")"
-          echo "::notice::APK verified OK: $APK (${SIZE_BYTES} bytes), 4 ABIs (arm64-v8a/armeabi-v7a/x86_64/x86), DEX 035 (API 21-36), 16KB ELF aligned, 82 PNGs, 32 OGGs, exported=true."
+          echo "::notice::APK verified OK: $APK (${SIZE_BYTES} bytes), 4 ABIs (arm64-v8a/armeabi-v7a/x86_64/x86), DEX 035 (API 21-36), 16KB ELF aligned, 82 PNGs, 34 OGGs, exported=true."
           rm -rf "$INSPECT"
 
       # ------------------------------------------------------------------
@@ -625,31 +626,29 @@ jobs:
 
       # first-release fallback: if no prior release, accept; otherwise VERSION_CODE must increase
       - name: Enforce VERSION_CODE monotonicity across releases
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           VERSION="$(cat version.properties | grep '^VERSION_NAME=' | head -1 | cut -d= -f2)"
           CODE="$(cat version.properties | grep '^VERSION_CODE=' | head -1 | cut -d= -f2)"
           if [ -n "$VERSION" ] && [ -n "$CODE" ]; then
             api="https://api.github.com/repos/${{ github.repository }}/releases/latest"
+            # `gh api` needs GH_TOKEN; without it the error was swallowed and
+            # this gate silently passed. Read the tag, not the display name
+            # (generate_release_notes releases have an empty `.name`).
             latest="$(gh api "$api" --jq '.tag_name' 2>/dev/null || echo '')"
             if [ -n "$latest" ]; then
-              latest_code="$(gh api "$api" --jq '.name' 2>/dev/null | sed 's/^v//' || echo '')"
+              latest_code="$(printf '%s' "$latest" | sed 's/^v//')"
               if [ -n "$latest_code" ]; then
                 latest_int="$(echo "$latest_code" | awk -F. '{print $1*10000 + $2*100 + $3}')"
                 cur_int="$(echo "$VERSION" | awk -F. '{print $1*10000 + $2*100 + $3}')"
                 if [ "$latest_int" -ge "$cur_int" ]; then
-                  echo "::error::Latest release $latest_code has VERSION_CODE >= new release $CODE; aborting."
+                  echo "::error::Latest release $latest_code is not older than new release $VERSION (code $CODE); aborting."
                   exit 1
                 fi
               fi
             fi
           fi
-
-      - name: Upload emulator screenshot artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-screenshots-${{ needs.apk.outputs.version_name }}
-          path: /tmp/f_*.png
-          if-no-files-found: ignore
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
