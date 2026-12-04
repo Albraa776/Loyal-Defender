@@ -711,8 +711,10 @@ assert_changed "Fire rocket" 150 2 /tmp/f_playing.png /tmp/f_fired.png
 # After fire tap, verify the app registered a shot (shots_fired >= 1) and the
 # process is still alive. This proves the tap was not swallowed and the game
 # responded with gameplay state change.
-FD_PID="$(timeout 10s adb shell pidof "$PKG" 2>/dev/null | tr -d '\r\n' || true)"
-FD_PROBE="$(timeout 10s adb shell cat '/data/data/$PKG/files/uiprobe.json' 2>/dev/null | tr -d '\r\n' || true)"
+FD_PID="$(check_pid "fire tap" 2>/dev/null || true)"
+# `read_probe` tries /data/data and /data/user/0; API 30+ stores it in the
+# latter, so a hardcoded /data/data read returned empty after a real shot.
+FD_PROBE="$(read_probe)"
 if [ -n "$FD_PROBE" ]; then
   FD_SHOTS="$(printf '%s' "$FD_PROBE" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("shots_fired", 0))' || true)"
 else
