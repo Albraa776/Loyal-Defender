@@ -94,17 +94,35 @@ fn replay_all_parity_cases_against_core() {
             // helpers like xorshift32 are covered via the rng stream fns).
             continue;
         };
+        // `terrainSummary` returns [roughness, ...]. The core keeps roughness
+        // private to Terrain::generate, so only the six derivable fields are
+        // comparable. Compare the tail explicitly instead of passing the
+        // expected roughness through as if it were an actual result.
+        let matches = if case.function == "terrainSummary" {
+            match (case.ok.as_array(), actual.as_array()) {
+                (Some(exp), Some(got)) if exp.len() == got.len() => json_close(
+                    &Value::Array(exp[1..].to_vec()),
+                    &Value::Array(got[1..].to_vec()),
+                ),
+                _ => false,
+            }
+        } else {
+            json_close(&case.ok, &actual)
+        };
         assert!(
-            json_close(&case.ok, &actual),
+            matches,
             "case {}: {:?} — expected {}, core produced {}",
-            case.function,
-            case.args,
-            case.ok,
-            actual
+            case.function, case.args, case.ok, actual
         );
         checked += 1;
     }
-    assert!(checked > 400, "only {checked} cases replayed against core");
+    // The corpus is fixed at 882 lines. The core replay surface skips the
+    // bridge-only functions and error cases, but the checked count must not
+    // silently shrink (the old `> 400` gate let ~180 cases disappear).
+    assert!(
+        checked >= 430,
+        "only {checked} cases replayed against core (expected >= 430)"
+    );
 }
 
 /// Replay one recorded case against the core API. Returns None for functions

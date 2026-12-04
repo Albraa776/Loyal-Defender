@@ -34,9 +34,10 @@ import android.view.DisplayCutout;
  * on KeyCode::Back; a second Back on the app root (Welcome) within the arm
  * window exits (see app.rs) — a single stray Back never exits.
  *
- * This is safe on every supported API level: the generated manifest does not
- * set android:enableOnBackInvokedCallback, so Android 13+ gesture navigation
- * still delivers KEYCODE_BACK through the legacy KeyEvent path.
+ * Predictive back is disabled via android:enableOnBackInvokedCallback="false"
+ * in the AndroidManifest.xml (set in game/Cargo.toml application_attributes),
+ * so Android 13+ gesture navigation delivers KEYCODE_BACK through the legacy
+ * KeyEvent path only, without predictive back preemption.
  */
 @Override
 public boolean dispatchKeyEvent(KeyEvent event) {

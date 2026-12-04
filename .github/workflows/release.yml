@@ -32,6 +32,53 @@ env:
   CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-z -C link-arg=max-page-size=16384"
 
 jobs:
+  validate:
+    name: fmt / clippy / test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux audio dev headers (ALSA for macroquad audio)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo build state
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo fmt --check
+        run: |
+          if ! OUT="$(cargo fmt --all -- --check 2>&1)"; then
+            echo "$OUT"
+            MSG="$(printf '%s' "$OUT" | head -c 3500 | python3 -c "import sys; print(sys.stdin.read().replace('%','%25').replace('\r','').replace('\n','%0A'))")"
+            echo "::error::$MSG"
+            exit 1
+          fi
+
+      - name: cargo clippy (deny warnings)
+        run: |
+          if ! OUT="$(CARGO_TERM_COLOR=never cargo clippy --workspace --all-targets -- -D warnings 2>&1)"; then
+            echo "$OUT"
+            MSG="$(printf '%s' "$OUT" | head -c 3500 | python3 -c "import sys; print(sys.stdin.read().replace('%','%25').replace('\r','').replace('\n','%0A'))")"
+            echo "::error::$MSG"
+            exit 1
+          fi
+
+      - name: cargo test (core parity + asset integrity suites)
+        run: |
+          if ! OUT="$(CARGO_TERM_COLOR=never cargo test --workspace 2>&1)"; then
+            echo "$OUT"
+            MSG="$(printf '%s' "$OUT" | tail -c 3500 | python3 -c "import sys; print(sys.stdin.read().replace('%','%25').replace('\r','').replace('\n','%0A'))")"
+            echo "::error::$MSG"
+            exit 1
+          fi
+          echo "$OUT" | tail -n 30
+
   apk:
     name: Build, verify & sign APK
     runs-on: ubuntu-latest
@@ -280,34 +327,52 @@ jobs:
           EXTRA_SO="$(find "$INSPECT/lib" -name '*.so' ! -name 'libloyaldefender.so')"
           [ -z "$EXTRA_SO" ] || { echo "::error::Unexpected native library in APK: $EXTRA_SO"; exit 1; }
 
-          # 3. Verify 16 KB ELF LOAD alignment on 64-bit ABIs (Android 15/16)
+          # 3. Verify the ELF `p_align` of EVERY LOAD segment meets the ABI page
+          # size: 16 KB on 64-bit (Android 15/16) and at least 4 KB on 32-bit.
+          # Android's 16 KB contract is p_align-based; p_offset/p_vaddr are not
+          # page-multiples in a normally linked several-segment ELF.
           for abi in arm64-v8a x86_64; do
             SO="$INSPECT/lib/$abi/libloyaldefender.so"
-            if ! "$READELF" -l "$SO" | awk '/LOAD/{print $NF}' | grep -Eq '^0x(4000|8000|10000)$'; then
-              echo "::error::$abi libloyaldefender.so lacks 16KB ELF LOAD alignment"
-              "$READELF" -l "$SO" | head -n 30 | while IFS= read -r l; do echo "::error::$l"; done
+            BAD="$("$READELF" -lW "$SO" | awk '$1=="LOAD" {print $NF}' | grep -Ev '^0x(4000|8000|10000)$' || true)"
+            if [ -n "$BAD" ]; then
+              echo "::error::$abi libloyaldefender.so has a LOAD segment with p_align < 16 KB: $BAD"
+              "$READELF" -lW "$SO" | head -n 30 | while IFS= read -r l; do echo "::error::$l"; done
+              exit 1
+            fi
+          done
+          for abi in armeabi-v7a x86; do
+            SO="$INSPECT/lib/$abi/libloyaldefender.so"
+            BAD="$("$READELF" -lW "$SO" | awk '$1=="LOAD" {print $NF}' | grep -Ev '^0x(1000|2000|4000|8000|10000)$' || true)"
+            if [ -n "$BAD" ]; then
+              echo "::error::$abi libloyaldefender.so has a LOAD segment with p_align < 4 KB: $BAD"
+              "$READELF" -lW "$SO" | head -n 30 | while IFS= read -r l; do echo "::error::$l"; done
               exit 1
             fi
           done
 
           # 4. Verify DEX 035 magic (API 21+) and matching library string
+          #    and assert dispatchKeyEvent + DisplayCutout present in DEX
           DEX_MAGIC="$(python3 -c "d=open('$INSPECT/classes.dex','rb').read(8); print(d.decode('ascii','replace').replace('\n','\\\\n').replace('\x00','\\\\0'))")"
           [ "$DEX_MAGIC" = 'dex\n035\0' ] || { echo "::error::Unexpected classes.dex magic '$DEX_MAGIC' (want dex\\n035\\0)"; exit 1; }
-          python3 -c "d=open('$INSPECT/classes.dex','rb').read(); assert b'loyaldefender' in d, 'loyaldefender missing from classes.dex'; assert b'loadLibrary' in d, 'loadLibrary missing from classes.dex'"
+          python3 -c "d=open('$INSPECT/classes.dex','rb').read(); assert b'loyaldefender' in d, 'loyaldefender missing from classes.dex'; assert b'loadLibrary' in d, 'loadLibrary missing from classes.dex'; assert b'dispatchKeyEvent' in d, 'dispatchKeyEvent missing from classes.dex'; assert b'DisplayCutout' in d, 'DisplayCutout missing from classes.dex'"
 
-          # 5. Verify assets: zero JPEGs, zero WAVs, all 32 OGGs, all 82 PNGs
+          # 5. Verify manifest has enableOnBackInvokedCallback disabled
+          echo "$XMLTREE" | grep -q 'enableOnBackInvokedCallback.*false' || { echo "::error::Missing android:enableOnBackInvokedCallback=false in AndroidManifest.xml"; exit 1; }
+
+          # 6. Verify assets: zero JPEGs, zero WAVs, all 34 OGGs, all 82 PNGs
           JPG_COUNT="$(find "$INSPECT/assets" -iname '*.jpg' -o -iname '*.jpeg' | wc -l)"
           WAV_COUNT="$(find "$INSPECT/assets" -iname '*.wav' | wc -l)"
           OGG_COUNT="$(find "$INSPECT/assets/sfx" -name '*.ogg' | wc -l)"
           PNG_COUNT="$(find "$INSPECT/assets/art" -name '*.png' | wc -l)"
           [ "$JPG_COUNT" -eq 0 ] || { echo "::error::Found $JPG_COUNT JPEG files in APK"; exit 1; }
           [ "$WAV_COUNT" -eq 0 ] || { echo "::error::Found $WAV_COUNT WAV files in APK"; exit 1; }
-          [ "$OGG_COUNT" -eq 32 ] || { echo "::error::Expected 32 OGG files, found $OGG_COUNT"; exit 1; }
+          # 32 SFX + 2 music loops (menu_theme_loop, game_theme_loop).
+          [ "$OGG_COUNT" -eq 34 ] || { echo "::error::Expected 34 OGG files (32 SFX + 2 music), found $OGG_COUNT"; exit 1; }
           [ "$PNG_COUNT" -eq 82 ] || { echo "::error::Expected 82 PNG files, found $PNG_COUNT"; exit 1; }
           test -f "$INSPECT/assets/font/joystix.otf" || { echo "::error::Missing assets/font/joystix.otf"; exit 1; }
 
           SIZE_BYTES="$(stat -c%s "$APK")"
-          echo "::notice::APK verified OK: $APK (${SIZE_BYTES} bytes), 4 ABIs (arm64-v8a/armeabi-v7a/x86_64/x86), DEX 035 (API 21-36), 16KB ELF aligned, 82 PNGs, 32 OGGs, exported=true."
+          echo "::notice::APK verified OK: $APK (${SIZE_BYTES} bytes), 4 ABIs (arm64-v8a/armeabi-v7a/x86_64/x86), DEX 035 (API 21-36), 16KB ELF aligned, 82 PNGs, 34 OGGs, exported=true."
           rm -rf "$INSPECT"
 
       # ------------------------------------------------------------------
@@ -360,6 +425,10 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
+      # Booting seven guests at once starves the x86 API 21/22 images on the
+      # hosted runner (adb never sees the device). Two waves of four keeps the
+      # legacy legs reliable without dropping any API level.
+      max-parallel: 4
       matrix:
         include:
           # Android 5.0 — the declared minSdk floor (DEX 035, old verifier path).
@@ -549,7 +618,7 @@ jobs:
   # ------------------------------------------------------------------
   publish:
     name: Publish GitHub Release
-    needs: [apk, smoke-test-android]
+    needs: [validate, apk, smoke-test-android]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -558,6 +627,32 @@ jobs:
         with:
           name: Loyal-Defender-v${{ needs.apk.outputs.version_name }}
           path: release-files
+
+      # first-release fallback: if no prior release, accept; otherwise VERSION_CODE must increase
+      - name: Enforce VERSION_CODE monotonicity across releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="$(cat version.properties | grep '^VERSION_NAME=' | head -1 | cut -d= -f2)"
+          CODE="$(cat version.properties | grep '^VERSION_CODE=' | head -1 | cut -d= -f2)"
+          if [ -n "$VERSION" ] && [ -n "$CODE" ]; then
+            api="https://api.github.com/repos/${{ github.repository }}/releases/latest"
+            # `gh api` needs GH_TOKEN; without it the error was swallowed and
+            # this gate silently passed. Read the tag, not the display name
+            # (generate_release_notes releases have an empty `.name`).
+            latest="$(gh api "$api" --jq '.tag_name' 2>/dev/null || echo '')"
+            if [ -n "$latest" ]; then
+              latest_code="$(printf '%s' "$latest" | sed 's/^v//')"
+              if [ -n "$latest_code" ]; then
+                latest_int="$(echo "$latest_code" | awk -F. '{print $1*10000 + $2*100 + $3}')"
+                cur_int="$(echo "$VERSION" | awk -F. '{print $1*10000 + $2*100 + $3}')"
+                if [ "$latest_int" -ge "$cur_int" ]; then
+                  echo "::error::Latest release $latest_code is not older than new release $VERSION (code $CODE); aborting."
+                  exit 1
+                fi
+              fi
+            fi
+          fi
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

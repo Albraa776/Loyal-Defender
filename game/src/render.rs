@@ -620,18 +620,24 @@ pub fn draw_world(
     let scale = state.scale;
     let a = alpha.clamp(0.0, 1.0);
 
-    // Background stretched over the whole visible rect (covers letterbox).
+    // Background cover-cropped over the visible rect (covers letterbox without
+    // stretching when the aspect ratio differs).
     let rect = view.visible_rect();
-    sprite(
-        assets,
-        "background.png",
-        rect.x,
-        rect.y,
-        rect.w,
-        rect.h,
-        false,
-        0.0,
+    let bg = assets.t("background.png");
+    let bw = bg.width();
+    let bh = bg.height();
+    let cover = (rect.w / bw).max(rect.h / bh);
+    let dw = bw * cover;
+    let dh = bh * cover;
+    draw_texture_ex(
+        &bg,
+        rect.x + (rect.w - dw) / 2.0,
+        rect.y + (rect.h - dh) / 2.0,
         WHITE,
+        DrawTextureParams {
+            dest_size: Some(vec2(dw, dh)),
+            ..Default::default()
+        },
     );
 
     fx.draw_clouds(assets);
@@ -653,12 +659,13 @@ pub fn draw_world(
     draw_fallout(state, assets, fx);
     draw_units(state, assets, prev, a, time, scale);
     draw_planes(state, assets, fx, prev, a, time, scale);
+    fx.draw_wreck_parts(assets);
     draw_helpers(state, assets, time, scale);
     draw_bombs(state, assets, prev, a, scale, time);
     draw_projectiles(state, assets, prev, a, scale);
     draw_effects(state, assets, fx, prev, a, scale, time);
     draw_gun(state, assets, prev, a, scale, time);
-    draw_aura(state, assets, time, scale);
+    draw_aura(state, assets, prev, a, time, scale);
     fx.draw_particles(assets);
     fx.draw_labels(assets, scale);
     draw_texts(state, assets, scale);
@@ -700,7 +707,7 @@ fn draw_crates(state: &GameState, assets: &Assets, prev: &Snapshot, a: f32, time
                 assets,
                 theme::crate_label(&crate_.kind),
                 cx,
-                crate_.body.y - 8.0 * scale,
+                cy - 8.0 * scale,
                 (11.0 * scale).max(8.0) as u16,
                 theme::crate_glint(&crate_.kind),
             );
@@ -756,14 +763,21 @@ fn draw_helpers(state: &GameState, assets: &Assets, time: f64, _scale: f32) {
 }
 
 /// Protection-aura bubble around the gun while the 30 s gift is active.
-fn draw_aura(state: &GameState, assets: &Assets, time: f64, _scale: f32) {
+fn draw_aura(state: &GameState, assets: &Assets, prev: &Snapshot, a: f32, time: f64, _scale: f32) {
     let Some(gun) = state.gun() else {
         return;
     };
     if gun.aura_ticks <= 0 || gun.dying || gun.drowning {
         return;
     }
-    let (gx, gy) = gun.body.center();
+    // Interpolate the gun center between ticks so the aura doesn't jitter.
+    let (gx, gy) = match prev.gun {
+        Some(g) => {
+            let c = gun.body.center();
+            (g.0 + (c.0 - g.0) * a, g.1 + (c.1 - g.1) * a)
+        }
+        None => gun.body.center(),
+    };
     let pulse = 0.75 + 0.25 * ((time * 6.0).sin() as f32 * 0.5 + 0.5);
     let r = gun.body.h as f32 * 1.1;
     glow(
@@ -896,37 +910,107 @@ fn draw_planes(
     time: f64,
     scale: f32,
 ) {
+    let is_chopper =
+        |kind: PlaneKind| matches!(kind, PlaneKind::RocketChopper | PlaneKind::BulletChopper);
     for (i, plane) in state.planes().iter().enumerate() {
         let frame = ((time * 40.0) as usize) % 4; // 25 ms per rotor frame
         let (cx, cy) = ipos(&prev.planes, i, body_pos(&plane.body), a);
         let w = plane.body.w as f32;
         let h = plane.body.h as f32;
-        // Core already supplies the signed dive angle.
+        // Per-plane visual phase so bob/bank are not in lockstep across aircraft.
+        let phase = (i as f32) * 2.1;
+        // Banking from travel direction + phase (clamped), layered on crash rotation.
+        let bank = ((time as f32 + phase) * 2.0).sin() * 0.06 * plane.dir;
+        let bank = bank.clamp(-0.06, 0.06);
         let rot = if plane.crashing {
             plane.crash_spin
         } else {
             0.0
+        } + bank;
+        // Vertical bob (draw-only, never the hitbox).
+        let bob_amp = if is_chopper(plane.kind) { 2.5 } else { 1.2 } * scale;
+        let bob = (time as f32 + phase).sin() * bob_amp;
+        let cy_bob = cy + bob;
+        let tint = if plane.hit_flash > 0 {
+            Color::new(1.0, 1.0, 1.0, 1.0)
+        } else {
+            WHITE
         };
         sprite(
             assets,
             plane_sprite(plane.kind, frame),
             cx - w / 2.0,
-            cy - h / 2.0,
+            cy_bob - h / 2.0,
             w,
             h,
             plane.body.facing,
             rot,
-            WHITE,
+            tint,
         );
+        // White hit-flash overlay while the hull is flashing.
+        if plane.hit_flash > 0 {
+            glow(
+                assets,
+                cx,
+                cy_bob,
+                w.max(h) * 1.6,
+                Color::new(1.0, 1.0, 1.0, 0.45),
+            );
+        }
+        // Rotor blades above helicopters, plus a faint disc.
+        if is_chopper(plane.kind) {
+            let ry = cy_bob - h * 0.5 - 8.0 * scale;
+            glow(assets, cx, ry, w * 1.0, Color::new(1.0, 1.0, 1.0, 0.10));
+            let blade = time as f32 * 7.0;
+            let len = w * 0.5;
+            for b in 0..3 {
+                let ang = blade + (b as f32) * 2.094;
+                draw_line(
+                    cx,
+                    ry,
+                    cx + ang.cos() * len,
+                    ry - ang.sin() * len,
+                    1.5 * scale,
+                    Color::new(0.9, 0.92, 1.0, 0.4),
+                );
+            }
+        }
+        // Propeller blur at the nose of fixed-wing aircraft.
+        if !is_chopper(plane.kind) {
+            let nose_x = cx
+                + if plane.body.facing {
+                    w * 0.55
+                } else {
+                    -w * 0.55
+                };
+            let pblur = 0.20 + 0.12 * ((time * 14.0).sin() as f32 * 0.5 + 0.5);
+            glow(
+                assets,
+                nose_x,
+                cy_bob,
+                w * 0.55,
+                Color::new(1.0, 1.0, 1.0, pblur),
+            );
+        }
+        // Engine exhaust at the nose, drifting behind the travel direction.
+        if !plane.crashing {
+            let nose_x = cx + if plane.body.facing { w * 0.5 } else { -w * 0.5 };
+            fx.engine_puff(nose_x, cy_bob, scale, plane.dir);
+        }
         // Burning trail.
         if plane.on_fire {
-            fx.fire_trail(cx, cy, scale);
+            fx.fire_trail(cx, cy_bob, scale);
+        }
+        // Wounded hull leaks smoke; severity = missing hit points.
+        let damaged = plane.max_hit_points - plane.hit_points;
+        if damaged > 0 {
+            fx.damage_smoke(cx, cy_bob, scale, damaged.clamp(1, 2));
         }
         // Upgrade stars above the plane (scaled like the original's 0.4 icons).
         let star = 25.0 * 0.4 * scale;
         let total = plane.stars.flak + plane.stars.firerate + i32::from(plane.stars.fast);
         let mut sx = cx - (total as f32 - 1.0).max(0.0) * star * 0.6;
-        let sy = plane.body.y - star * 0.7;
+        let sy = cy_bob - star * 0.7;
         for _ in 0..plane.stars.flak {
             sprite(
                 assets,
@@ -1210,11 +1294,17 @@ fn draw_gun(state: &GameState, assets: &Assets, prev: &Snapshot, a: f32, scale: 
         WHITE,
     );
 
-    // Rocket launcher at the gun's top-center (rocket spawn point).
-    let lx = cx;
-    let ly = gun.body.y + gun.body.h as f32 / 15.0 + 4.0 * scale;
+    // Rocket launcher at the gun's top-center (rocket spawn point), offset
+    // toward the facing shoulder and interpolated between ticks.
     let lw = ui_sizes::LAUNCHER.0 as f32 * scale;
     let lh = ui_sizes::LAUNCHER.1 as f32 * scale;
+    let launch_off = if gun.body.facing {
+        lw * 0.28
+    } else {
+        -lw * 0.28
+    };
+    let lx = cx + launch_off;
+    let ly = cy - h * 0.43 + 4.0 * scale;
     sprite(
         assets,
         "rocketlauncher.png",
@@ -1278,7 +1368,7 @@ fn draw_gun(state: &GameState, assets: &Assets, prev: &Snapshot, a: f32, scale: 
         let bw = 30.0 * scale;
         let bh = 4.0 * scale;
         let bx = cx - bw / 2.0;
-        let by = gun.body.y - 8.0 * scale;
+        let by = cy - h * 0.5 - 8.0 * scale;
         draw_rectangle(
             bx - 1.0,
             by - 1.0,

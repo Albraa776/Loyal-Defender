@@ -156,6 +156,13 @@ pub struct Plane {
     pub aim_jitter: i32,
     /// Supply plane: crate still aboard.
     pub has_crate: bool,
+    /// Enhanced durability (v1.1): hits remaining before the aircraft is
+    /// downed. Every plane takes three player hits; each non-fatal hit emits
+    /// `PlaneHit` so the presentation layer can flash/smoke the hull.
+    pub hit_points: i32,
+    pub max_hit_points: i32,
+    /// Ticks of white hit-flash, decremented by the sim.
+    pub hit_flash: i32,
 }
 
 /// Bomb kinds (`bvm` subclasses).

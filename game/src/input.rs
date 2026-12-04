@@ -3,8 +3,10 @@
 //! [`Input`] commands each simulation tick.
 //!
 //! Gesture thresholds mirror `AirAttackActivity.r()` / `bzi.a(density)`:
-//! - tap window 300 ms, walk-start delay 200 ms
-//! - swipe threshold (50·d)² px², dig-start radius (40·d)² px²
+//! - tap window 300 ms (configurable via [`InputManager::set_tap_window_ms`]),
+//!   walk-start delay 300 ms, jump window 420 ms
+//! - swipe threshold (30·d)² px², dig-start radius (40·d + 12·d) px with the
+//!   start latched on the gun
 //!
 //! All touch coordinates are DPI-scaled via [`ui::touch_screen_pos`] and
 //! mapped into world space via [`WorldView::to_world`] so aiming, walking and
@@ -17,9 +19,16 @@ use loyal_defender_core::Input;
 use crate::render::WorldView;
 use crate::ui;
 
-const TAP_WINDOW: f64 = 0.30;
-const WALK_DELAY: f64 = 0.20;
+const DEFAULT_TAP_WINDOW: f64 = 0.30;
+const WALK_DELAY: f64 = 0.30;
+const JUMP_WINDOW: f64 = 0.42;
+const JUMP_SPEED: f32 = 150.0;
+const JUMP_BUFFER_TICKS: u8 = 4;
+const SWIPE_DIST: f32 = 30.0;
 const DIG_HOLD: f64 = 0.30;
+const DIG_RADIUS: f32 = 40.0;
+const GUN_TOLERANCE: f32 = 12.0;
+const DIG_CANCEL: f32 = 110.0;
 
 /// Active pointer gesture (in world coordinates).
 struct Pointer {
@@ -30,7 +39,11 @@ struct Pointer {
     t0: f64,
     jumped: bool,
     dig: bool,
+    /// Where the current dig began; the core cancels the dig beyond DIG_CANCEL.
+    dig_origin: Vec2,
     last_dig_pos: Option<Vec2>,
+    /// Gesture began on the gun, so it may only become a dig, never a jump.
+    start_on_gun: bool,
 }
 
 /// A secondary touch can fire only after it completes as a short, low-motion tap.
@@ -41,11 +54,29 @@ struct SecondaryTap {
     t0: f64,
 }
 
-fn is_clean_tap(held: f64, moved: Vec2, scale: f32) -> bool {
-    held < TAP_WINDOW && moved.length() < 60.0 * scale
+fn is_clean_tap(held: f64, moved: Vec2, scale: f32, window: f64) -> bool {
+    held < window && moved.length() < 60.0 * scale
 }
 
-#[derive(Default)]
+fn gun_radius2(scale: f32) -> f32 {
+    ((DIG_RADIUS + GUN_TOLERANCE) * scale).powi(2)
+}
+
+fn new_pointer(touch_id: Option<u64>, wp: Vec2, gun_center: Option<Vec2>, scale: f32) -> Pointer {
+    let start_on_gun = gun_center.is_some_and(|g| (wp - g).length_squared() <= gun_radius2(scale));
+    Pointer {
+        touch_id,
+        start: wp,
+        pos: wp,
+        t0: get_time(),
+        jumped: false,
+        dig: false,
+        dig_origin: wp,
+        last_dig_pos: None,
+        start_on_gun,
+    }
+}
+
 pub struct InputManager {
     pointer: Option<Pointer>,
     secondary_taps: Vec<SecondaryTap>,
@@ -53,10 +84,32 @@ pub struct InputManager {
     pointer_walk: Option<i8>,
     /// Keyboard walk direction of the last tick (for WalkStop edges).
     key_walk: Option<i8>,
-    /// Keyboard dig active (S / Down).
-    key_dig: bool,
+    /// Keyboard dig started and not yet ended (S / Down edge latch).
+    key_dig_latched: bool,
+    /// Keyboard jump requested for the current press (reset on release).
+    key_jump_latched: bool,
+    /// One pending Jump (dx, dy) and the ticks it remains offered.
+    jump_buffer: Option<(Vec2, u8)>,
+    /// Tap window in seconds.
+    tap_window: f64,
     /// One-shot intents queued between ticks.
     intents: Vec<Input>,
+}
+
+impl Default for InputManager {
+    fn default() -> Self {
+        Self {
+            pointer: None,
+            secondary_taps: Vec::new(),
+            pointer_walk: None,
+            key_walk: None,
+            key_dig_latched: false,
+            key_jump_latched: false,
+            jump_buffer: None,
+            tap_window: DEFAULT_TAP_WINDOW,
+            intents: Vec::new(),
+        }
+    }
 }
 
 fn key_walk_dir() -> Option<i8> {
@@ -69,6 +122,14 @@ fn key_walk_dir() -> Option<i8> {
     }
 }
 
+fn key_jump_down() -> bool {
+    is_key_down(KeyCode::W) || is_key_down(KeyCode::Up) || is_key_down(KeyCode::Space)
+}
+
+fn key_jump_pressed() -> bool {
+    is_key_pressed(KeyCode::W) || is_key_pressed(KeyCode::Up) || is_key_pressed(KeyCode::Space)
+}
+
 fn key_dig_held() -> bool {
     is_key_down(KeyCode::S) || is_key_down(KeyCode::Down)
 }
@@ -76,6 +137,11 @@ fn key_dig_held() -> bool {
 impl InputManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Set the maximum press duration, in milliseconds, that counts as a tap.
+    pub fn set_tap_window_ms(&mut self, ms: u32) {
+        self.tap_window = ms as f64 / 1000.0;
     }
 
     /// Frame-level pointer bookkeeping. `gun_center` is in world coords;
@@ -90,6 +156,7 @@ impl InputManager {
     ) {
         let ts = ui::frame_touches();
         let using_touch = !ts.is_empty();
+        let tap_window = self.tap_window;
 
         // Multi-touch quality-of-life: while a primary touch is holding to walk,
         // a short secondary tap fires. Defer the decision until release so a
@@ -122,7 +189,7 @@ impl InputManager {
                 p.pos = view.to_world(ui::touch_screen_pos(t.position));
                 if matches!(t.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
                     if t.phase == TouchPhase::Ended
-                        && is_clean_tap(get_time() - p.t0, p.pos - p.start, scale)
+                        && is_clean_tap(get_time() - p.t0, p.pos - p.start, scale, tap_window)
                     {
                         completed.push(p.pos);
                     }
@@ -149,15 +216,7 @@ impl InputManager {
                             continue;
                         }
                         let wp = view.to_world(sp);
-                        self.pointer = Some(Pointer {
-                            touch_id: Some(t.id),
-                            start: wp,
-                            pos: wp,
-                            t0: get_time(),
-                            jumped: false,
-                            dig: false,
-                            last_dig_pos: None,
-                        });
+                        self.pointer = Some(new_pointer(Some(t.id), wp, gun_center, scale));
                         primary_id = Some(t.id);
                         break;
                     }
@@ -184,15 +243,7 @@ impl InputManager {
                 let sp: Vec2 = mouse_position().into();
                 if !ignore_rect.is_some_and(|r| r.contains(sp)) {
                     let wp = view.to_world(sp);
-                    self.pointer = Some(Pointer {
-                        touch_id: None,
-                        start: wp,
-                        pos: wp,
-                        t0: get_time(),
-                        jumped: false,
-                        dig: false,
-                        last_dig_pos: None,
-                    });
+                    self.pointer = Some(new_pointer(None, wp, gun_center, scale));
                 }
             }
             return;
@@ -226,7 +277,7 @@ impl InputManager {
             // Release: quick clean tap → fire at the release point.
             let held = get_time() - pointer.t0;
             let moved = pointer.pos - pointer.start;
-            if !pointer.jumped && !pointer.dig && is_clean_tap(held, moved, scale) {
+            if !pointer.jumped && !pointer.dig && is_clean_tap(held, moved, scale, tap_window) {
                 self.intents.push(Input::TapFire {
                     x: pointer.pos.x,
                     y: pointer.pos.y,
@@ -245,32 +296,25 @@ impl InputManager {
 
         let held = get_time() - pointer.t0;
         let moved = pos - pointer.start;
-        let swipe2 = (50.0 * scale).powi(2);
-        let dig_r2 = (40.0 * scale).powi(2);
+        let moved2 = moved.length_squared();
+        let swipe2 = (SWIPE_DIST * scale).powi(2);
+        let on_gun_now =
+            gun_center.is_some_and(|g| (pos - g).length_squared() <= gun_radius2(scale));
+        let dig_candidate = pointer.start_on_gun || on_gun_now;
+        let speed = moved.length() / held.max(1e-3) as f32;
 
-        // Swipe → jump (only before dig or walk has locked in).
-        if !pointer.jumped
-            && !pointer.dig
-            && self.pointer_walk.is_none()
-            && moved.length_squared() > swipe2
-            && held < 0.65
-        {
-            pointer.jumped = true;
-            self.intents.push(Input::Jump {
-                dx: moved.x,
-                dy: moved.y,
-            });
-            return;
-        }
         if pointer.jumped {
             return;
         }
 
-        // Hold on the gun → dig mode.
-        let on_gun = gun_center
-            .map(|g| (pos - g).length_squared() <= dig_r2)
-            .unwrap_or(false);
         if pointer.dig {
+            // Core cancels the dig beyond DIG_CANCEL: stop sending moves and re-arm.
+            if (pos - pointer.dig_origin).length() > DIG_CANCEL * scale {
+                pointer.dig = false;
+                pointer.last_dig_pos = None;
+                pointer.start_on_gun = false;
+                return;
+            }
             // Drag digs; queue a move when the finger advanced.
             let send = pointer
                 .last_dig_pos
@@ -280,13 +324,34 @@ impl InputManager {
                 pointer.last_dig_pos = Some(pos);
                 self.intents.push(Input::DigMove { x: pos.x, y: pos.y });
             }
-        } else if on_gun && held > DIG_HOLD {
+            return;
+        }
+
+        // Near-gun gesture: hold or drag before the hold threshold digs, never jumps.
+        if dig_candidate && (held > DIG_HOLD || moved2 > swipe2) {
             pointer.dig = true;
+            pointer.dig_origin = pos;
             pointer.last_dig_pos = Some(pos);
             self.pointer_walk = None;
             self.intents.push(Input::DigStart { x: pos.x, y: pos.y });
-        } else if !on_gun && held > WALK_DELAY {
-            // Hold → walk toward the finger (direction resolved per tick).
+            return;
+        }
+
+        // Swipe → jump. A fast swipe counts even past the jump window, so a
+        // frame hitch does not turn it into a walk.
+        let fast = speed > JUMP_SPEED * scale;
+        if !dig_candidate
+            && self.pointer_walk.is_none()
+            && moved2 > swipe2
+            && (held < JUMP_WINDOW || fast)
+        {
+            pointer.jumped = true;
+            self.jump_buffer = Some((moved, JUMP_BUFFER_TICKS));
+            return;
+        }
+
+        // Hold → walk toward the finger (direction resolved per tick).
+        if !dig_candidate && held > WALK_DELAY {
             self.pointer_walk = Some(0);
         }
     }
@@ -310,39 +375,47 @@ impl InputManager {
         }
         self.key_walk = kdir;
 
-        // Keyboard jump (W / Up / Space).
-        if is_key_pressed(KeyCode::W)
-            || is_key_pressed(KeyCode::Up)
-            || is_key_pressed(KeyCode::Space)
-        {
-            // Slight forward bias in the facing direction.
-            let dx = if gun_facing_left { -0.35 } else { 0.35 };
-            out.push(Input::Jump { dx, dy: -1.0 });
+        // Keyboard jump (W / Up / Space): one request per physical press.
+        if key_jump_down() || key_jump_pressed() {
+            if !self.key_jump_latched {
+                self.key_jump_latched = true;
+                // Slight forward bias in the facing direction.
+                let dx = if gun_facing_left { -0.35 } else { 0.35 };
+                self.jump_buffer = Some((Vec2::new(dx, -1.0), JUMP_BUFFER_TICKS));
+            }
+        } else {
+            self.key_jump_latched = false;
+        }
+
+        // Emit the pending jump exactly once. Re-offering it for several ticks
+        // made one swipe consume the double jump (the first jump left the
+        // ground, the buffered re-send immediately spent the second).
+        if let Some((dir, _ticks)) = self.jump_buffer.take() {
+            out.push(Input::Jump {
+                dx: dir.x,
+                dy: dir.y,
+            });
         }
 
         // Keyboard dig (S / Down): carve under the gun, following walk dir.
-        let dig_now = key_dig_held();
-        match (dig_now, self.key_dig) {
-            (true, false) => {
-                if let Some(g) = gun_center {
-                    let dir = kdir.unwrap_or(0);
-                    let pos = Vec2::new(g.x + dir as f32 * 20.0 * scale, g.y + 26.0 * scale);
+        match gun_center.filter(|_| key_dig_held()) {
+            Some(g) => {
+                let dir = kdir.unwrap_or(0);
+                let pos = Vec2::new(g.x + dir as f32 * 20.0 * scale, g.y + 26.0 * scale);
+                if self.key_dig_latched {
+                    self.intents.push(Input::DigMove { x: pos.x, y: pos.y });
+                } else {
+                    self.key_dig_latched = true;
                     self.intents.push(Input::DigStart { x: pos.x, y: pos.y });
                 }
             }
-            (true, true) => {
-                if let Some(g) = gun_center {
-                    let dir = kdir.unwrap_or(0);
-                    let pos = Vec2::new(g.x + dir as f32 * 20.0 * scale, g.y + 26.0 * scale);
-                    self.intents.push(Input::DigMove { x: pos.x, y: pos.y });
+            None => {
+                if self.key_dig_latched {
+                    self.key_dig_latched = false;
+                    self.intents.push(Input::DigEnd);
                 }
             }
-            (false, true) => {
-                self.intents.push(Input::DigEnd);
-            }
-            (false, false) => {}
         }
-        self.key_dig = dig_now;
 
         // Pointer hold-walk (only when not digging and not keyboard-walking).
         if self.pointer_walk.is_some() && kdir.is_none() {
@@ -366,19 +439,26 @@ impl InputManager {
         out
     }
 
-    /// Reset transient pointer state (pause/menu/new-game transitions).
+    /// Reset transient input state (pause/menu/new-game transitions). Ends any
+    /// active dig and walk in the core and drops queued intents and gestures.
     pub fn reset(&mut self) {
-        if let Some(p) = &self.pointer {
-            if p.dig {
-                self.intents.push(Input::DigEnd);
-            }
+        let dig_active = self.key_dig_latched || self.pointer.as_ref().is_some_and(|p| p.dig);
+        let walking = self.key_walk.is_some() || self.pointer_walk.is_some();
+
+        self.intents.clear();
+        self.secondary_taps.clear();
+        if dig_active {
+            self.intents.push(Input::DigEnd);
         }
-        if self.pointer_walk.is_some() {
+        if walking {
             self.intents.push(Input::WalkStop);
         }
         self.pointer = None;
         self.pointer_walk = None;
-        self.key_dig = false;
+        self.key_walk = None;
+        self.key_dig_latched = false;
+        self.key_jump_latched = false;
+        self.jump_buffer = None;
     }
 }
 
@@ -389,9 +469,15 @@ mod tests {
 
     #[test]
     fn clean_tap_requires_short_hold_and_small_motion() {
-        assert!(is_clean_tap(0.1, Vec2::new(4.0, 3.0), 1.0));
-        assert!(!is_clean_tap(0.3, Vec2::ZERO, 1.0));
-        assert!(!is_clean_tap(0.1, Vec2::new(61.0, 0.0), 1.0));
-        assert!(is_clean_tap(0.1, Vec2::new(61.0, 0.0), 1.1));
+        assert!(is_clean_tap(0.1, Vec2::new(4.0, 3.0), 1.0, 0.30));
+        assert!(!is_clean_tap(0.3, Vec2::ZERO, 1.0, 0.30));
+        assert!(!is_clean_tap(0.1, Vec2::new(61.0, 0.0), 1.0, 0.30));
+        assert!(is_clean_tap(0.1, Vec2::new(61.0, 0.0), 1.1, 0.30));
+    }
+
+    #[test]
+    fn clean_tap_honours_configured_window() {
+        assert!(is_clean_tap(0.2, Vec2::ZERO, 1.0, 0.25));
+        assert!(!is_clean_tap(0.2, Vec2::ZERO, 1.0, 0.15));
     }
 }

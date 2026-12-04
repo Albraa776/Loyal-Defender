@@ -4,9 +4,9 @@ All formatting, lint, tests, Android packaging, and emulator validation run in
 GitHub Actions. Do not build or execute the game locally for release evidence.
 
 **Building the APK locally is not supported.** All APK packaging happens in
-GitHub Actions (`.github/workflows/release.yml`), on `ubuntu-latest`. This
-keeps every release reproducible and avoids requiring contributors to install
-a matching NDK/SDK.
+GitHub Actions (`.github/workflows/release.yml`), on `ubuntu-latest`. This keeps
+the build environment consistent and avoids requiring contributors to install a
+matching NDK/SDK. It does **not** imply bit-for-bit reproducible APK output.
 
 ### Pipeline overview
 
@@ -42,10 +42,12 @@ a matching NDK/SDK.
    signs with `apksigner sign --min-sdk-version 21` using the committed public
    keystore (`branding/loyal-defender.keystore`), and runs an automated APK
    integrity check (manifest, `exported=true`, `extractNativeLibs=true`, all 4
-   ABIs `libloyaldefender.so`, 16 KB ELF LOAD alignment, DEX 035, 82 PNGs / 32
-   OGGs).
+   ABIs `libloyaldefender.so`, 16 KB ELF LOAD alignment, DEX 035, the expected
+   PNG/OGG asset set, and the Java/dex `loyaldefender` + `loadLibrary` strings).
+   The check fails closed: a missing or mismatched artifact stops the release.
 
-6. **Emulator smoke-test matrix** — the signed APK boots on seven emulators
+6. **Emulator smoke-test matrix** — the signed APK boots on seven emulator legs:
+   six blocking legs plus one advisory leg
    (reactivecircus/android-emulator-runner@v2, KVM udev rule for hardware
    acceleration, `fail-fast: false` so every leg always runs):
 
@@ -143,8 +145,9 @@ cargo-quad-apk splices into miniquad's `MainActivity.java` before javac
 - **Split-screen**: entering split-screen resizes the window without
   restarting the activity (the packager hardcodes
   `android:configChanges="orientation|keyboardHidden|screenSize"`); the world
-  re-adapts to the viewport drift — menus rebuild, an active match restarts
-  at the settled size. `smallestScreenSize` cannot be added to the activity
+  re-adapts to the viewport drift in place - menus rebuild, and an active match
+  keeps running at the settled size (v1.1.0 no longer restarts it).
+  `smallestScreenSize` cannot be added to the activity
   attributes (duplicate `configChanges` attribute = aapt2 error).
 - **Menus are pointer-only**: no D-pad/keyboard focus traversal yet; Android
   TV remote navigation is future work. The Back key works everywhere.
@@ -152,11 +155,12 @@ cargo-quad-apk splices into miniquad's `MainActivity.java` before javac
 ## Version single source of truth
 
 `version.properties` (repo root) holds `VERSION_NAME` and `VERSION_CODE`.
-CI reads it to name the APK/ZIP and to cross-check the versions declared in
-`game/Cargo.toml` (`[package] version` and
-`[package.metadata.android] version_name` / `version_code`). A version
-mismatch fails the build. When bumping the version, update all of them in one
-commit (see [CONTRIBUTING.md](../CONTRIBUTING.md)).
+The current release is **1.1.0** (version code **4**). CI reads the file to name
+the APK/ZIP and to cross-check the versions declared in `game/Cargo.toml`
+(`[package] version` and `[package.metadata.android]` `version_name` /
+`version_code`). A version mismatch fails the build (fail-closed). When bumping
+the version, update all of them in one commit (see
+[CONTRIBUTING.md](../CONTRIBUTING.md)).
 
 ## Assets pipeline (CI)
 
@@ -173,9 +177,12 @@ commit (see [CONTRIBUTING.md](../CONTRIBUTING.md)).
   committed `branding/icon.png` into Android resources under `game/res/`:
   legacy launcher mipmaps (`mipmap-mdpi` … `mipmap-xxxhdpi`) plus an adaptive
   icon for Android 8.0+ (`mipmap-anydpi-v26/ic_launcher.xml` with a
-  108dp-scale foreground layer in `mipmap-*` and a solid-color background in
-  `res/values/colors.xml`). ImageMagick (`magick`/`convert`) does the scaling;
-  `game/res/` is git-ignored — it is a build product.
+  108dp-scale `ic_launcher_foreground.png` in `mipmap-*` and a solid-color
+  `ic_launcher_background.png` per density). The background is a **bitmap**, not
+  a `res/values/colors.xml` entry: cargo-quad-apk overlays the user resource
+  directory with `aapt2 link -R`, and an overlay may add new file resources but
+  cannot define a new value resource. ImageMagick (`magick`/`convert`) does the
+  scaling; `game/res/` is git-ignored — it is a build product.
 
 - **Keystore**: committed, intentionally public (see
   [branding/keystore.properties](../branding/keystore.properties) and the
@@ -195,5 +202,7 @@ be committed to this repository.
 - If the `core/` porting agent commits the bridge/recorded artifacts, add the
   marker file `core/.rust-anything-gate-enabled` and the gate becomes a
   blocking CI check.
-- Until then the **authoritative behavior gate is the parity suite**:
-  `cargo test --workspace` in `validate.yml`.
+- Until then the **authoritative behavior gate is `cargo test --workspace`** in
+  `validate.yml`, which includes the replayed core parity subset. The harness has
+  882 recorded cases, ~612 with results; not all are replayed. No CI claim here
+  says otherwise.

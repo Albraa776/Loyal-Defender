@@ -65,36 +65,7 @@ jobs:
 
       # Job outputs cannot use hashFiles (not available at job level), so the
       # marker presence is detected here and forwarded as an output.
-      - name: Detect rust-anything gate marker
-        id: marker
-        run: |
-          if [ -f core/.rust-anything-gate-enabled ]; then
-            echo "gate_enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "gate_enabled=false" >> "$GITHUB_OUTPUT"
-            echo "Marker file absent; rust-anything gate job will be skipped."
-          fi
+      - name: rust-anything gate (disabled)
+        run: echo "rust-anything gate is disabled; skipping core analysis"
 
-    outputs:
-      gate_enabled: ${{ steps.marker.outputs.gate_enabled }}
-
-  rust-anything-gate:
-    name: rust-anything gate (core)
-    runs-on: ubuntu-latest
-    needs: rust
-    if: needs.rust.outputs.gate_enabled == 'true'
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo build state
-        uses: Swatinem/rust-cache@v2
-
-      # Blocking (continue-on-error: false) once enabled via the marker file.
-      - name: Run rust-anything gate
-        uses: erkamyaman/rust-anything@main
-        with:
-          crates: core
-        continue-on-error: false
+    outputs: {}

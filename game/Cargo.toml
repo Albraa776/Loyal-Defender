@@ -3,7 +3,7 @@
 # cargo-quad-apk packages the binary as `lib<target_name>.so` while
 # miniquad's MainActivity calls `System.loadLibrary(package_name.split('.').last())`.
 name = "loyaldefender"
-version = "1.0.2" # MUST equal version.properties VERSION_NAME
+version = "1.1.0" # MUST equal version.properties VERSION_NAME
 edition = "2021"
 description = "Loyal Defender — enhanced open-source rebuild of Air Attack (macroquad app shell)"
 license = "MIT"
@@ -24,8 +24,8 @@ serde_json = "1"
 [package.metadata.android]
 package_name = "io.github.albraa776.loyaldefender"
 label = "Loyal Defender"
-version_code = 3        # MUST equal version.properties VERSION_CODE
-version_name = "1.0.2"  # MUST equal VERSION_NAME
+version_code = 4        # MUST equal version.properties VERSION_CODE
+version_name = "1.1.0"  # MUST equal VERSION_NAME
 
 # compile/target SDK; platform android-35 is available in CI
 android_version = 35
@@ -53,10 +53,8 @@ opengles_version_minor = 0
 
 [package.metadata.android.application_attributes]
 "android:allowBackup" = "true"
-# Native libraries are compressed in the APK; extracting ensures compatibility
-# from Android 5.0 (API 21) through Android 16 (API 36), paired with 16 KB
-# ELF PT_LOAD alignment on 64-bit ABIs.
 "android:extractNativeLibs" = "true"
+"android:enableOnBackInvokedCallback" = "false"
 
 [package.metadata.android.activity_attributes]
 # Required on Android 12+ (API 31+) whenever an activity has an intent-filter:

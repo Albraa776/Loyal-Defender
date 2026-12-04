@@ -13,7 +13,7 @@ use crate::audio::{Audio, MusicSlot};
 use crate::fx::{BannerStyle, Fx};
 use crate::input::InputManager;
 use crate::layout;
-use crate::persist::{SaveData, VolumeChannel};
+use crate::persist::{self, SaveData, VolumeChannel};
 use crate::probe;
 use crate::render::{draw_world, world_view, Snapshot, TerrainRenderer};
 use crate::theme;
@@ -87,9 +87,14 @@ pub struct App {
     paused: bool,
     save: SaveData,
     pending: Option<PendingWorld>,
-    /// Armed while `Screen::Playing` so viewport drift (Android insets settling
-    /// right after a match starts, or window resizes) re-adapts the world.
-    playing_adapt_armed: bool,
+    /// Seed chosen by "Generate New Terrain"; reused by the next match so the
+    /// button actually affects the world the player is about to play.
+    next_match_seed: Option<i64>,
+    /// Monotonic count of player fire presses, published in the CI probe so a
+    /// smoke test can prove the tap actually fired instead of trusting pixels.
+    shots_fired: u64,
+    /// Frozen render clock while paused (particles/rotors must not advance).
+    world_time: f64,
     name_entry: Option<NameEntry>,
     new_record_rank: Option<usize>,
     /// Hover-sound bookkeeping (index of the currently hovered widget).
@@ -131,6 +136,14 @@ fn difficulty_name(d: Difficulty) -> &'static str {
     }
 }
 
+fn difficulty_from_name(name: &str) -> Difficulty {
+    match name {
+        "Hard" => Difficulty::Hard,
+        "Classic" => Difficulty::Classic,
+        _ => Difficulty::Easy,
+    }
+}
+
 impl App {
     pub fn new(assets: Assets) -> Self {
         let save = SaveData::load();
@@ -139,19 +152,29 @@ impl App {
             screen_width().max(320.0) as i32,
             screen_height().max(240.0) as i32,
         );
-        let state = GameState::new(w, h, Difficulty::Easy, seed);
+        let menu_difficulty = difficulty_from_name(&save.settings.last_difficulty);
+        let state = GameState::new(w, h, menu_difficulty, seed);
         let terrain = TerrainRenderer::new(&state.terrain, &assets);
-        let fx = Fx::new(w as f32, h as f32, seed as u64, save.settings.particles);
+        let fx = Fx::new(
+            w as f32,
+            h as f32,
+            seed as u64,
+            save.settings.particles_enabled(),
+        );
+        let mut input = InputManager::new();
+        input.set_tap_window_ms(save.settings.tap_ms_clamped());
         Self {
             audio: Audio::new(),
             fx,
-            input: InputManager::new(),
+            input,
             prev: Snapshot::default(),
             sim_acc: 0.0,
             screen: Screen::Welcome,
             paused: false,
             pending: None,
-            playing_adapt_armed: false,
+            next_match_seed: None,
+            shots_fired: 0,
+            world_time: 0.0,
             name_entry: None,
             new_record_rank: None,
             hover_slot: None,
@@ -241,25 +264,15 @@ impl App {
     pub async fn frame(&mut self, dt: f32) {
         let dt = dt.min(0.25);
 
-        // Adapt the world if Android fullscreen insets or window resize changed
-        // the viewport dimensions. macroquad exposes no resize event, so the
-        // drift check against screen_width/height is the resize detector.
+        // Adapt the menu diorama if the viewport changed. During a live match we
+        // NEVER rebuild: the world is simulation state, not decoration, and a
+        // resize/inset settle must not wipe the run. The renderer letterboxes
+        // the existing world instead (render.rs `world_view`).
         if self.pending.is_none() {
             let (w, h) = Self::current_world_dims();
             let drifted = (w - self.state.width).abs() > 16 || (h - self.state.height).abs() > 16;
-            if drifted {
-                if !matches!(self.screen, Screen::Playing | Screen::GameOver) {
-                    // Menus: the world is decorative — rebuild it freely.
-                    self.rebuild_world(false);
-                } else if self.screen == Screen::Playing && self.playing_adapt_armed {
-                    // Insets-settle race at match start: PendingWorld::NewGame
-                    // baked the pre-settle dimensions. On the first observed
-                    // drift after entering Playing (and any later one) rebuild
-                    // the match at the settled viewport size — in that race
-                    // window the run has barely started, so the restart is
-                    // invisible.
-                    self.rebuild_world(true);
-                }
+            if drifted && !matches!(self.screen, Screen::Playing | Screen::GameOver) {
+                self.rebuild_world(false);
             }
         }
 
@@ -267,7 +280,7 @@ impl App {
         if let Some(p) = self.pending.take() {
             match p {
                 PendingWorld::NewGame(diff) => {
-                    let seed = now_seed();
+                    let seed = self.next_match_seed.take().unwrap_or_else(now_seed);
                     let (w, h) = Self::current_world_dims();
                     let mut events = Vec::new();
                     self.state = GameState::new(w, h, diff, seed);
@@ -283,10 +296,10 @@ impl App {
                     self.screen = Screen::Playing;
                     self.paused = false;
                     self.sim_acc = 0.0;
+                    self.shots_fired = 0;
+                    self.world_time = 0.0;
                     self.input.reset();
                     self.post_tick(&events);
-                    // Watch for viewport drift (insets settling) from now on.
-                    self.playing_adapt_armed = true;
                 }
                 PendingWorld::BackToMenu => {
                     let seed = now_seed();
@@ -307,7 +320,11 @@ impl App {
                     self.input.reset();
                 }
                 PendingWorld::NewTerrain => {
-                    self.state.generate_new_terrain(now_seed());
+                    // Persist the chosen seed so "Generate New Terrain" changes
+                    // the next match too, not just the menu diorama.
+                    let seed = now_seed();
+                    self.state.generate_new_terrain(seed);
+                    self.next_match_seed = Some(seed);
                     self.terrain = TerrainRenderer::new(&self.state.terrain, &self.assets);
                     self.prev = Snapshot::of(&self.state);
                 }
@@ -405,12 +422,14 @@ impl App {
                 self.tick_once();
                 self.sim_acc -= TICK;
             }
+            self.world_time += dt as f64;
         }
 
         // Music policy (lazy: theme loops decode on first use of their slot).
+        // Pause keeps the SAME slot playing at reduced volume instead of
+        // dropping the decoded loop and restarting it from 0:00.
         let music = match (self.screen, self.paused) {
-            (Screen::Playing, false) => MusicSlot::Game,
-            (Screen::Playing, true) => MusicSlot::None,
+            (Screen::Playing, _) => MusicSlot::Game,
             (Screen::GameOver, _) => MusicSlot::GameOver,
             _ => MusicSlot::Menu,
         };
@@ -418,11 +437,17 @@ impl App {
         self.audio
             .set_music(&mut self.assets, music, music_vol)
             .await;
+        if self.paused && self.screen == Screen::Playing {
+            self.audio.duck_music(&self.assets, 0.25);
+        } else {
+            self.audio.unduck_music(&self.assets);
+        }
 
         // FX integration each frame (fire trails, gas wisps, bomb whistles).
-        self.frame_visuals(dt);
-
-        self.fx.update(dt);
+        if !self.paused {
+            self.frame_visuals(dt);
+            self.fx.update(dt);
+        }
         self.render(dt);
 
         // Publish the self-describing UI probe after drawing, so any screen
@@ -469,8 +494,17 @@ impl App {
             }
             Screen::Help(_) | Screen::Highscores | Screen::GameOver => Vec::new(),
         };
+        let game = probe::GameStateProbe {
+            shots_fired: self.shots_fired,
+            score: self.state.score(),
+            wave: self.state.wave.wave,
+            planes: self.state.planes().len(),
+            projectiles: self.state.projectiles().len(),
+            tick: self.state.ticks,
+            paused: self.paused,
+        };
         self.probe
-            .update(self.screen.probe_name(), sw, sh, &widgets);
+            .update(self.screen.probe_name(), sw, sh, &widgets, game);
     }
 
     fn live_gun_center(&self) -> Option<Vec2> {
@@ -503,8 +537,12 @@ impl App {
             .take_inputs(gun_center, facing_left, self.state.scale);
         // Dig inputs carve the terrain — mark dirty rects for the renderer.
         for input in &inputs {
-            if let Input::DigStart { x, y } | Input::DigMove { x, y } = input {
-                self.terrain.mark(*x, *y, 4.0 * self.state.scale + 3.0);
+            match input {
+                Input::DigStart { x, y } | Input::DigMove { x, y } => {
+                    self.terrain.mark(*x, *y, 4.0 * self.state.scale + 3.0);
+                }
+                Input::TapFire { .. } => self.shots_fired += 1,
+                _ => {}
             }
         }
         let mut events = Vec::new();
@@ -572,11 +610,28 @@ impl App {
                     self.fx.explosion(*x, *y, *radius, *kind);
                     self.mark_explosion_dirty(*kind, *x, *y, *radius);
                 }
+                Event::PlaneHit {
+                    x,
+                    y,
+                    hp_left,
+                    kind,
+                } => {
+                    self.sfx("plane_hit");
+                    self.fx.plane_hit(*x, *y, self.state.scale);
+                    self.fx.shake(1.2);
+                    let _ = (hp_left, kind);
+                }
                 Event::PlaneDestroyed {
                     x,
                     y,
                     midair_fireball,
+                    kind,
                 } => {
+                    // Physical wreck: the renderer sheds sprite-cut parts with
+                    // their own gravity/spin, on top of the regular explosion.
+                    self.sfx("plane_debris");
+                    self.fx
+                        .plane_wreck(*kind, *x, *y, false, self.state.scale, *midair_fireball);
                     if *midair_fireball {
                         self.sfx("crash");
                         self.fx
@@ -590,7 +645,10 @@ impl App {
                     }
                     self.fx.shake(5.0);
                 }
-                Event::PlaneCrashStarted { x, y } => {
+                Event::PlaneCrashStarted { x, y, kind } => {
+                    self.sfx("plane_hit");
+                    self.fx.plane_hit(*x, *y, self.state.scale);
+                    let _ = kind;
                     self.fx
                         .explosion(*x, *y, 8.0 * self.state.scale, ExplosionKind::BulletGround);
                 }
@@ -761,6 +819,28 @@ impl App {
         }
     }
 
+    /// Record the current run's score without entering the game-over flow.
+    /// Used by "Quit to menu" so abandoning a run does not lose the highscore.
+    fn record_run_score(&mut self) {
+        let score = self.state.score();
+        if score <= 0 {
+            return;
+        }
+        let diff = difficulty_name(self.state.difficulty).to_owned();
+        let name = if self.save.name.is_empty() {
+            "PLAYER".to_owned()
+        } else {
+            self.save.name.clone()
+        };
+        self.save.submit(HighscoreEntry {
+            name,
+            score,
+            difficulty: diff,
+            timestamp_ms: now_millis(),
+        });
+        self.save.save();
+    }
+
     fn on_game_over(&mut self, score: i32, _wave: i32) {
         let diff = difficulty_name(self.state.difficulty);
         let mut name = self.save.name.clone();
@@ -798,7 +878,7 @@ impl App {
             &mut self.fx,
             &self.prev,
             alpha,
-            get_time(),
+            self.world_time,
             &view,
         );
         set_default_camera();
@@ -994,6 +1074,9 @@ impl App {
 
     fn start(&mut self, diff: Difficulty) {
         self.sfx("ui_select");
+        // Remember the player's last choice for the menu diorama next launch.
+        self.save.settings.last_difficulty = difficulty_name(diff).to_owned();
+        self.save.save();
         self.pending = Some(PendingWorld::NewGame(diff));
     }
 
@@ -1062,11 +1145,68 @@ impl App {
             "PARTICLES",
             l.toggle_box,
             l.toggle_hit,
-            self.save.settings.particles,
+            self.save.settings.particles_enabled(),
             l.toggle_font,
         ) {
-            self.save.settings.particles = new_particles;
+            // Keep the 5-level density in sync: off -> 0, on -> default (2).
+            self.save.settings.set_particle_level(if new_particles {
+                persist::PARTICLE_LEVEL_DEFAULT
+            } else {
+                0
+            });
             self.fx.enabled = new_particles;
+            self.sfx("mouseclick");
+            self.save.save();
+        }
+
+        // Tap-time slider (150..=700 ms): the input manager uses it for the
+        // tap-vs-hold window, so changing it takes effect immediately.
+        let tap_row = &l.tap_slider;
+        let tap_label = format!("{} MS", self.save.settings.tap_ms_clamped());
+        if let Some(v) = ui::slider_at_range(
+            &self.assets,
+            "TAP TIME",
+            tap_row.label_y,
+            tap_row.track,
+            tap_row.hit,
+            self.save.settings.tap_ms_clamped(),
+            layout::TAP_TIME_MIN,
+            layout::TAP_TIME_MAX,
+            &tap_label,
+            tap_row.font,
+        ) {
+            self.save.settings.set_tap_ms(v);
+            self.input
+                .set_tap_window_ms(self.save.settings.tap_ms_clamped());
+            self.save.save();
+        }
+
+        // Particle density stepper (0..=4).
+        let stepper = &l.particle_stepper;
+        if let Some(change) = ui::stepper_at(
+            &self.assets,
+            "PARTICLE DENSITY",
+            stepper.label_x,
+            stepper.label_y,
+            stepper.minus,
+            stepper.plus,
+            stepper.value_center,
+            self.save.settings.particle_level,
+            stepper.min,
+            stepper.max,
+            stepper.font,
+        ) {
+            let level = match change {
+                ui::StepperChange::Decrease => self.save.settings.particle_level.saturating_sub(1),
+                ui::StepperChange::Increase => self
+                    .save
+                    .settings
+                    .particle_level
+                    .saturating_add(1)
+                    .min(stepper.max),
+            };
+            self.save.settings.set_particle_level(level);
+            self.fx.enabled = self.save.settings.particles_enabled();
             self.sfx("mouseclick");
             self.save.save();
         }
@@ -1095,12 +1235,12 @@ impl App {
             (
                 "jump.png",
                 "JUMPING",
-                "SWIPE UP TO JUMP. SWIPE\nAGAIN IN MID-AIR.\nBOOTS GIVE UNLIMITED JUMPS.\nDESKTOP: W / UP / SPACE.",
+                "SWIPE TO JUMP. SWIPE AGAIN\nIN MID-AIR FOR A DOUBLE JUMP.\nLAND TO REFILL BOTH JUMPS.\nDESKTOP: W / UP / SPACE.",
             ),
             (
                 "fire.png",
                 "SHOOTING",
-                "TAP ANYWHERE TO FIRE A\nROCKET AT THAT POINT.\n1 ROCKET IN AIR AT A TIME.\nPIERCING ROCKETS FLY THROUGH.",
+                "TAP ANYWHERE TO FIRE ROCKETS\nAT THAT POINT. EVERY PRESS\nFIRES; VOLLEYS GROW WITH\nTHE WAVE. DESKTOP: MOUSE TAP.",
             ),
             (
                 "dig.png",
@@ -1110,7 +1250,7 @@ impl App {
             (
                 "background.png",
                 "HINTS",
-                "CAPTURE PILOTS FOR +1 LIFE.\nGAS CARRIERS KILL ON TOUCH.\nSHOOT THE SUPPLY PLANE.\nGRAB DISARMED WARHEADS.",
+                "AIRCRAFT TAKE 3 HITS TO DOWN.\nCAPTURE PILOTS FOR +1 LIFE.\nGAS CARRIERS KILL ON TOUCH.\nSHOOT THE SUPPLY PLANE.",
             ),
         ];
         let (img, title, body) = pages[page.min(4)];
@@ -1169,7 +1309,12 @@ impl App {
         self.hover(40, prev.hovered());
         self.hover(41, ok.hovered());
         self.hover(42, next.hovered());
-        if prev.draw(&self.assets) {
+        let prev_clicked = if page == 0 {
+            prev.draw_disabled(&self.assets)
+        } else {
+            prev.draw(&self.assets)
+        };
+        if prev_clicked {
             self.sfx("mouseclick");
             self.screen = Screen::Help(page.saturating_sub(1));
         }
@@ -1177,7 +1322,12 @@ impl App {
             self.sfx("mouseclick");
             self.screen = Screen::Welcome;
         }
-        if next.draw(&self.assets) {
+        let next_clicked = if page >= 4 {
+            next.draw_disabled(&self.assets)
+        } else {
+            next.draw(&self.assets)
+        };
+        if next_clicked {
             self.sfx("mouseclick");
             self.screen = Screen::Help((page + 1).min(4));
         }
@@ -1221,7 +1371,9 @@ impl App {
             let step = ((sh * 0.72) / 10.0).min(26.0 * u);
             let font_sz = (12.0 * u).max(9.0) as u16;
             let mut y = sh * 0.22;
-            for (i, row) in rows.iter().enumerate() {
+            // The save keeps up to 10 rows PER difficulty; the screen shows the
+            // overall best 10 and never draws over the Back button.
+            for (i, row) in rows.iter().take(10).enumerate() {
                 let col = if i == 0 {
                     theme::GOLD
                 } else {
@@ -1274,21 +1426,22 @@ impl App {
         let sw = screen_width();
         let sh = screen_height();
 
-        // HUD: score + wave top-left.
+        // HUD: score + wave top-left. Keep a readable floor even on small
+        // phones (the old 11*ui floor dropped to 6-7 px at 640x360).
         ui::draw_text_outlined(
             &self.assets,
             &format!("SCORE {}", self.state.score()),
             14.0 * u,
             24.0 * u,
-            (14.0 * u) as u16,
+            (14.0 * u).max(11.0) as u16,
             theme::GOLD,
         );
         ui::draw_text_outlined(
             &self.assets,
             &format!("WAVE {}", self.state.wave.wave.max(1)),
             14.0 * u,
-            44.0 * u,
-            (11.0 * u) as u16,
+            46.0 * u,
+            (11.0 * u).max(10.0) as u16,
             theme::STEEL,
         );
 
@@ -1328,11 +1481,13 @@ impl App {
             }
         }
 
-        // Lives icons top-right (soldier_small per spec §4.6).
+        // Lives icons top-right (soldier_small per spec §4.6). Show up to 8
+        // icons plus a "+N" badge so pilot-capture lives never become invisible.
         let lives = self.state.lives.max(0);
         let icon_h = 30.0 * u;
         let icon_w = icon_h * (12.0 / 26.0);
-        for i in 0..lives.min(8) {
+        let shown = lives.min(8);
+        for i in 0..shown {
             sprite_screen(
                 &self.assets,
                 "soldier_small.png",
@@ -1343,6 +1498,16 @@ impl App {
                 false,
                 0.0,
                 WHITE,
+            );
+        }
+        if lives > shown {
+            ui::draw_text_outlined(
+                &self.assets,
+                &format!("+{}", lives - shown),
+                sw - 16.0 * u - shown as f32 * (icon_w + 6.0 * u) - 4.0 * u,
+                34.0 * u,
+                (10.0 * u).max(9.0) as u16,
+                theme::GOLD,
             );
         }
 
@@ -1396,13 +1561,14 @@ impl App {
             self.hover(62, quit.hovered());
             if quit.draw(&self.assets) {
                 self.sfx("mouseclick");
+                // Quitting is not a reason to throw the run away: record the
+                // waves completed before returning to the menu.
+                self.record_run_score();
                 self.pending = Some(PendingWorld::BackToMenu);
             }
-            if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::P) {
-                self.paused = false;
-                self.input.reset();
-                self.sfx("mouseclick");
-            }
+            // Keyboard resume is handled once per frame in `frame()`; checking
+            // it here as well paused and instantly unpaused on the same key
+            // edge (the double-click bug).
         }
     }
 

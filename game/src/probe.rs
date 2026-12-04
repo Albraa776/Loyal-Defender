@@ -9,11 +9,10 @@
 //! {"screen":"welcome","widgets":{"play":{"x":226.5,"y":180.0,"w":46.5,"h":46.5},"settings":{"x":413.5,"y":180.0,"w":46.5,"h":46.5}},"screen_w":640.0,"screen_h":360.0}
 //! ```
 //!
-//! Coordinates are **logical** screen pixels — macroquad's `screen_width()` /
-//! `screen_height()`, i.e. physical pixels divided by the display density. `x`
-//! and `y` are the widget CENTER; `w` and `h` are its extent. A smoke test
-//! therefore taps `(x * density, y * density)` and never re-derives layout
-//! math. Rects come from the same [`crate::layout`] helpers the screens draw
+//! Coordinates are **device** pixels as macroquad reports them on Android
+//! (`dpi_scale == 1.0`); the CI smoke script taps them raw. `x` and `y` are
+//! the widget CENTER; `w` and `h` are its extent. Rects come from the same
+//! [`crate::layout`] helpers the screens draw
 //! with, so they cannot silently drift from the rendered UI.
 //!
 //! Writes use a temp file plus rename, so readers never observe a partial
@@ -79,12 +78,34 @@ fn round1(v: f32) -> f32 {
     (v * 10.0).round() / 10.0
 }
 
+/// Gameplay snapshot published beside the widget rects. CI asserts that a
+/// scripted fire tap increments `shots_fired` and that `tick` advances, so a
+/// green smoke run can no longer be produced by an animated menu alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GameStateProbe {
+    pub shots_fired: u64,
+    pub score: i32,
+    pub wave: i32,
+    pub planes: usize,
+    pub projectiles: usize,
+    pub tick: u64,
+    pub paused: bool,
+}
+
 #[derive(Serialize)]
 struct ProbeDoc<'a> {
     screen: &'a str,
     widgets: BTreeMap<&'a str, WidgetRect>,
     screen_w: f32,
     screen_h: f32,
+    /// Gameplay state captured for CI verification.
+    shots_fired: u64,
+    score: i32,
+    wave: i32,
+    planes: usize,
+    projectiles: usize,
+    tick: u64,
+    paused: bool,
 }
 
 /// Write-on-change probe publisher. Cheap to call every frame: an unchanged
@@ -94,6 +115,7 @@ pub struct Probe {
     dir: Option<PathBuf>,
     last_screen: Option<&'static str>,
     last_size: (u32, u32),
+    last_game: Option<GameStateProbe>,
     /// Backoff after a failed resolve/write so a read-only filesystem is not
     /// hammered every frame.
     retry_after: Option<Instant>,
@@ -108,9 +130,24 @@ impl Probe {
         sw: f32,
         sh: f32,
         widgets: &[(&'static str, WidgetRect)],
+        game: GameStateProbe,
     ) {
         let size = (sw.round() as u32, sh.round() as u32);
-        if self.last_screen == Some(screen) && self.last_size == size {
+        // `tick` changes every simulation step; writing the file 25x/second is
+        // pointless flash I/O. Publish when anything the smoke test consumes
+        // changes, and let `tick` ride along with those writes.
+        let game_changed = match self.last_game {
+            None => true,
+            Some(prev) => {
+                prev.shots_fired != game.shots_fired
+                    || prev.score != game.score
+                    || prev.wave != game.wave
+                    || prev.planes != game.planes
+                    || prev.projectiles != game.projectiles
+                    || prev.paused != game.paused
+            }
+        };
+        if self.last_screen == Some(screen) && self.last_size == size && !game_changed {
             return;
         }
         if self.retry_after.is_some_and(|t| Instant::now() < t) {
@@ -132,6 +169,13 @@ impl Probe {
                 .collect(),
             screen_w: round1(sw),
             screen_h: round1(sh),
+            shots_fired: game.shots_fired,
+            score: game.score,
+            wave: game.wave,
+            planes: game.planes,
+            projectiles: game.projectiles,
+            tick: game.tick,
+            paused: game.paused,
         };
         let Ok(bytes) = serde_json::to_vec(&doc) else {
             return;
@@ -139,6 +183,7 @@ impl Probe {
         if write_atomic(dir, &bytes).is_ok() {
             self.last_screen = Some(screen);
             self.last_size = size;
+            self.last_game = Some(game);
             self.retry_after = None;
         } else {
             self.retry_after = Some(Instant::now() + Duration::from_secs(1));
@@ -195,11 +240,18 @@ mod tests {
             widgets,
             screen_w: round1(640.0),
             screen_h: round1(360.0),
+            shots_fired: 0,
+            score: 0,
+            wave: 0,
+            planes: 0,
+            projectiles: 0,
+            tick: 0,
+            paused: false,
         };
         let json = serde_json::to_string(&doc).expect("probe document serializes");
         assert_eq!(
             json,
-            r#"{"screen":"welcome","widgets":{"play":{"x":226.5,"y":180.0,"w":46.5,"h":46.5},"settings":{"x":413.5,"y":180.0,"w":46.5,"h":46.5}},"screen_w":640.0,"screen_h":360.0}"#
+            r#"{"screen":"welcome","widgets":{"play":{"x":226.5,"y":180.0,"w":46.5,"h":46.5},"settings":{"x":413.5,"y":180.0,"w":46.5,"h":46.5}},"screen_w":640.0,"screen_h":360.0,"shots_fired":0,"score":0,"wave":0,"planes":0,"projectiles":0,"tick":0,"paused":false}"#
         );
 
         // Round-trip as the smoke script's json.load() would see it.
@@ -218,11 +270,18 @@ mod tests {
             widgets: BTreeMap::new(),
             screen_w: 640.0,
             screen_h: 360.0,
+            shots_fired: 0,
+            score: 0,
+            wave: 0,
+            planes: 0,
+            projectiles: 0,
+            tick: 0,
+            paused: false,
         };
         let json = serde_json::to_string(&doc).unwrap();
         assert_eq!(
             json,
-            r#"{"screen":"playing","widgets":{},"screen_w":640.0,"screen_h":360.0}"#
+            r#"{"screen":"playing","widgets":{},"screen_w":640.0,"screen_h":360.0,"shots_fired":0,"score":0,"wave":0,"planes":0,"projectiles":0,"tick":0,"paused":false}"#
         );
     }
 

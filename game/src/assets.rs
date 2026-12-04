@@ -21,7 +21,7 @@ use crate::theme;
 /// `assets/sfx` (no extension). The two theme loops are NOT here — they are
 /// large (tens of MB of decoded PCM) and load lazily via [`MUSIC_FILES`] to
 /// keep startup memory low on 2 GB Android Go devices.
-pub const SFX_FILES: [&str; 30] = [
+pub const SFX_FILES: [&str; 32] = [
     "bombexplosion",
     "bullethitsground",
     "clusterbombexplosion",
@@ -29,6 +29,7 @@ pub const SFX_FILES: [&str; 30] = [
     "clusterfragmentexplode",
     "crash",
     "crashland",
+    "plane_debris",
     "digging",
     "dudbombticking",
     "gameover",
@@ -41,6 +42,7 @@ pub const SFX_FILES: [&str; 30] = [
     "nuke_part1",
     "nuke_part2",
     "ooh",
+    "plane_hit",
     "parachute",
     "parachute_cut",
     "pilotcapture",
@@ -284,6 +286,9 @@ impl Assets {
                     .await
                     .unwrap_or_else(|e| panic!("missing art asset {path}: {e:?}"))
             };
+            // ART uses nearest filtering for crisp pixel art; the font is left
+            // at its default (linear) filtering.
+            t.set_filter(FilterMode::Nearest);
             tex.insert(*name, t);
             done += 1;
             if idx % 8 == 7 {

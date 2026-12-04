@@ -16,6 +16,10 @@ pub const OLIVE_BRIGHT: Color = Color::new(0.62, 0.74, 0.28, 1.0);
 pub const ALERT: Color = Color::new(0.86, 0.23, 0.16, 1.0);
 /// Toxic green for gas FX.
 pub const GAS_GREEN: Color = Color::new(0.42, 0.78, 0.30, 1.0);
+/// Damage/exhaust smoke base (gray).
+pub const SMOKE: Color = Color::new(0.30, 0.29, 0.27, 1.0);
+/// Engine exhaust puff (faint warm gray).
+pub const ENGINE_EXHAUST: Color = Color::new(0.72, 0.68, 0.62, 1.0);
 /// Fire orange for explosions/flames.
 pub const FIRE: Color = Color::new(1.0, 0.55, 0.12, 1.0);
 /// Fire yellow-hot core.
