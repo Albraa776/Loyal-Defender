@@ -327,35 +327,24 @@ jobs:
           EXTRA_SO="$(find "$INSPECT/lib" -name '*.so' ! -name 'libloyaldefender.so')"
           [ -z "$EXTRA_SO" ] || { echo "::error::Unexpected native library in APK: $EXTRA_SO"; exit 1; }
 
-          # 3. Verify 16 KB ELF LOAD alignment on 64-bit ABIs (Android 15/16)
+          # 3. Verify the ELF `p_align` of EVERY LOAD segment meets the ABI page
+          # size: 16 KB on 64-bit (Android 15/16) and at least 4 KB on 32-bit.
+          # Android's 16 KB contract is p_align-based; p_offset/p_vaddr are not
+          # page-multiples in a normally linked several-segment ELF.
           for abi in arm64-v8a x86_64; do
             SO="$INSPECT/lib/$abi/libloyaldefender.so"
-            if ! "$READELF" -l "$SO" | awk '/LOAD/{print $NF}' | grep -Eq '^0x(4000|8000|10000)$'; then
-              echo "::error::$abi libloyaldefender.so lacks 16KB ELF LOAD alignment"
-              "$READELF" -l "$SO" | head -n 30 | while IFS= read -r l; do echo "::error::$l"; done
+            BAD="$("$READELF" -lW "$SO" | awk '$1=="LOAD" {print $NF}' | grep -Ev '^0x(4000|8000|10000)$' || true)"
+            if [ -n "$BAD" ]; then
+              echo "::error::$abi libloyaldefender.so has a LOAD segment with p_align < 16 KB: $BAD"
+              "$READELF" -lW "$SO" | head -n 30 | while IFS= read -r l; do echo "::error::$l"; done
               exit 1
             fi
           done
-
-          # 3b. Verify EVERY LOAD segment's p_offset and p_vaddr is aligned to
-          # the ABI page size (16 KB on 64-bit, 4 KB on 32-bit). The previous
-          # awk parsed PhysAddr and rejected valid 16 KB-aligned arm64 libs.
-          for abi in arm64-v8a x86_64 armeabi-v7a x86; do
+          for abi in armeabi-v7a x86; do
             SO="$INSPECT/lib/$abi/libloyaldefender.so"
-            case "$abi" in
-              arm64-v8a|x86_64) PAGE=16384 ;;
-              *) PAGE=4096 ;;
-            esac
-            BAD_SEG=0
-            while read -r _type off vaddr _rest; do
-              off_dec=$((off))
-              vaddr_dec=$((vaddr))
-              if [ $((off_dec % PAGE)) -ne 0 ] || [ $((vaddr_dec % PAGE)) -ne 0 ]; then
-                echo "::error::$abi LOAD segment not aligned to $PAGE bytes (offset=$off vaddr=$vaddr)"
-                BAD_SEG=1
-              fi
-            done < <("$READELF" -lW "$SO" | awk '$1=="LOAD" {print $1, $2, $3}')
-            if [ "$BAD_SEG" -ne 0 ]; then
+            BAD="$("$READELF" -lW "$SO" | awk '$1=="LOAD" {print $NF}' | grep -Ev '^0x(1000|2000|4000|8000|10000)$' || true)"
+            if [ -n "$BAD" ]; then
+              echo "::error::$abi libloyaldefender.so has a LOAD segment with p_align < 4 KB: $BAD"
               "$READELF" -lW "$SO" | head -n 30 | while IFS= read -r l; do echo "::error::$l"; done
               exit 1
             fi
